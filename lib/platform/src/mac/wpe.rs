@@ -601,6 +601,12 @@ pub struct PageIvars {
 	/// The primary button is down for a ⌃-click, which the page gets as
 	/// the secondary button's (its context click).
 	context_click: Cell<bool>,
+	/// Trackpad pinches go to the page as Ctrl+wheel instead of bubbling up
+	/// to the host view ([`WebViewLook::pinch_to_page`]).
+	pinch_to_page: Cell<bool>,
+	/// Whether the active trackpad pinch gesture is owned by the page
+	/// (latched on `NSEventPhase::Began`).
+	pinching:      Cell<bool>,
 	/// Whether its frames are read for a still instead, shared with an
 	/// `ABHost`'s frame thread.
 	screen:        Arc<Screen>,
@@ -818,6 +824,52 @@ define_class!(
 				for &step in steps {
 					page.input(&Input::Scroll { x, y, dx, dy, held, step });
 				}
+			});
+		}
+
+		#[unsafe(method(magnifyWithEvent:))]
+		fn magnify_with_event(&self, event: &NSEvent) {
+			let phase = event.phase();
+			let iv = self.ivars();
+			let owned = if phase.contains(NSEventPhase::Began) {
+				let take = iv.pinch_to_page.get() && self.web().is_some();
+				iv.pinching.set(take);
+				take
+			} else if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
+				iv.pinching.replace(false)
+			} else {
+				iv.pinching.get()
+			};
+			if !owned {
+				// SAFETY: forwarding the same selector and argument to NSView so
+				// the gesture reaches the host view along the responder chain.
+				let () = unsafe { msg_send![super(self), magnifyWithEvent: event] };
+				return;
+			}
+			if !phase.intersects(NSEventPhase::Began | NSEventPhase::Changed) {
+				return;
+			}
+			let Some(web) = self.web() else {
+				return;
+			};
+			let dy = crate::conventions::magnification_wheel(event.magnification());
+			if dy == 0.0 {
+				return;
+			}
+			let scale = web.layout.get().2;
+			if scale <= 0.0 {
+				return;
+			}
+			let at = self.at(&web, event);
+			web.with_page(|page| {
+				page.input(&Input::Scroll {
+					x:    at.x,
+					y:    at.y,
+					dx:   0.0,
+					dy:   dy * scale,
+					held: Held { ctrl: true, ..Held::default() },
+					step: WheelStep::Gesture,
+				});
 			});
 		}
 
@@ -1178,6 +1230,8 @@ impl PageView {
 			buttons: Cell::new(0),
 			cursor: Cell::new(Cursor::Default),
 			context_click: Cell::new(false),
+			pinch_to_page: Cell::new(false),
+			pinching: Cell::new(false),
 			screen: Arc::default(),
 			layer,
 			ime: Composer::new(),
@@ -2232,6 +2286,7 @@ impl Views {
 				|| old.zoom != look.zoom;
 			old.clone_from(look);
 			entry.target.set_escapes(look.escapes);
+			entry.view.ivars().pinch_to_page.set(look.pinch_to_page);
 		} else if !placed {
 			return;
 		}

@@ -13,6 +13,16 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### macOS
+
+- Settings › General › Browser › Pass trackpad pinch to web pages sends trackpad pinches to web pages instead of zooming page layout
+
+### Fixed
+
+- Reset Font Size (⌘0, Ctrl+0 on Windows and Linux) also resets a focused browser block's page zoom back to 100%
+
 ## 1.0.3
 
 ### Added
