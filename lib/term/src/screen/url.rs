@@ -446,7 +446,7 @@ impl Screen {
 			.max()
 			.unwrap_or(0);
 		// First a "://" just after the cursor, then one anywhere before it.
-		let ahead = self.find_colon_slash(row, x + max_prefix_len + 3, x.saturating_sub(2));
+		let ahead = self.find_colon_slash_ahead(row, x, max_prefix_len);
 		if ahead != 0
 			&& self.has_url_beyond_colon_slash(row, ahead)
 			&& let Some(start) = self.url_prefix_at(row, ahead)
@@ -464,6 +464,26 @@ impl Screen {
 		self.url_prefix_at(row, colon).unwrap_or(row.cols)
 	}
 
+	/// The column of the `:` of the `://` at or shortly after `x` (when `x` is
+	/// inside the scheme or `://`), or 0 when there is none before a
+	/// non-hostname character.
+	fn find_colon_slash_ahead(&self, row: &Row<'_>, x: usize, max_prefix_len: usize) -> usize {
+		let limit = (x + max_prefix_len).min(row.cols.saturating_sub(1));
+		let mut pos = x.saturating_sub(2).max(1);
+		while pos <= limit {
+			let s1 = row.next(pos);
+			let s2 = row.next(s1);
+			if s2 < row.cols && row.ch(pos) == ':' && row.ch(s1) == '/' && row.ch(s2) == '/' {
+				return pos;
+			}
+			if pos >= x && !self.hostname_char(row.ch(pos)) {
+				return 0;
+			}
+			pos = s1;
+		}
+		0
+	}
+
 	/// The column of the `:` of the `://` at or before `x`, or 0 when there is
 	/// none; every character walked over must be a hostname character.
 	fn find_colon_slash(&self, row: &Row<'_>, x: usize, limit: usize) -> usize {
@@ -473,7 +493,7 @@ impl Screen {
 			FirstSlash,
 			SecondSlash,
 		}
-		let limit = limit.max(2);
+		let limit = limit.max(1);
 		let mut pos = x.min(row.cols.saturating_sub(1));
 		if pos < limit {
 			return 0;
@@ -530,8 +550,10 @@ impl Screen {
 		}
 	}
 
-	/// The column a configured URL scheme starts at, ending just before `at`.
+	/// The column the longest configured URL scheme starts at, ending just
+	/// before `at` and bounded on the left by a non-scheme character.
 	fn url_prefix_at(&self, row: &Row<'_>, at: usize) -> Option<usize> {
+		let mut best: Option<usize> = None;
 		for prefix in &self.config.url_prefixes {
 			let chars: Vec<char> = prefix.chars().collect();
 			if at < chars.len() {
@@ -547,10 +569,16 @@ impl Screen {
 				}
 			}
 			if matched {
-				return Some(start);
+				if start > 0 {
+					let before = row.ch(row.prev(start));
+					if before.is_ascii_alphanumeric() || matches!(before, '+' | '-' | '.') {
+						continue;
+					}
+				}
+				best = Some(best.map_or(start, |prev| prev.min(start)));
 			}
 		}
-		None
+		best
 	}
 
 	/// The column just before the third `/` at or after `url_start` — the end
@@ -998,5 +1026,41 @@ mod tests {
 		screen.feed(b"http://moo.com");
 		assert!(!screen.detect_urls());
 		assert_eq!(screen.url_at(0, 1).map(|u| u.url).as_deref(), Some("http://moo.com"));
+	}
+
+	#[test]
+	fn set_url_prefixes_updates_detection_live_and_handles_long_and_overlapping_schemes() {
+		use crate::config::merge_url_prefixes;
+
+		let mut screen = Screen::new(80, 4);
+		screen.feed(
+			b"obsidian://open?vault=notes linear://issue/ENG-1\r\nmy-git://repo/1 nothttp://example.com http://ab.co end",
+		);
+		// Before configuring extras, custom schemes are ignored and
+		// suffix-colliding schemes do not falsely match built-in `git` or `http`.
+		assert_eq!(screen.url_at(0, 0), None);
+		assert_eq!(screen.url_at(0, 30), None);
+		assert_eq!(screen.url_at(1, 0), None);
+		assert_eq!(screen.url_at(1, 4), None);
+		assert_eq!(screen.url_at(1, 20), None);
+		assert_eq!(screen.url_at(1, 39).map(|u| u.url).as_deref(), Some("http://ab.co"));
+
+		let prefixes =
+			merge_url_prefixes(["obsidian", "linear", "my-git", "my-very-long-custom-scheme"]);
+		screen.set_url_prefixes(&prefixes);
+		assert_eq!(
+			screen.url_at(0, 0).map(|u| u.url).as_deref(),
+			Some("obsidian://open?vault=notes")
+		);
+		assert_eq!(screen.url_at(0, 30).map(|u| u.url).as_deref(), Some("linear://issue/ENG-1"));
+		assert_eq!(screen.url_at(1, 0).map(|u| u.url).as_deref(), Some("my-git://repo/1"));
+		assert_eq!(screen.url_at(1, 20), None);
+		// Hovering the first char of a short URL still works when a much longer
+		// scheme increases max_prefix_len past the trailing space.
+		assert_eq!(screen.url_at(1, 39).map(|u| u.url).as_deref(), Some("http://ab.co"));
+
+		// Reverting to defaults turns custom schemes off again.
+		screen.set_url_prefixes(&merge_url_prefixes(std::iter::empty::<&str>()));
+		assert_eq!(screen.url_at(0, 0), None);
 	}
 }

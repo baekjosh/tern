@@ -85,6 +85,20 @@ impl Screen {
 		self.config.allow_hyperlinks = allow;
 	}
 
+	/// Replaces the URL schemes detected in plain-text terminal output
+	/// (`url_prefixes`, a config reload).
+	pub fn set_url_prefixes(&mut self, prefixes: &[String]) {
+		if self.config.url_prefixes != prefixes {
+			self.config.url_prefixes = prefixes.to_vec();
+		}
+	}
+
+	/// The URL schemes currently detected in plain-text terminal output.
+	#[must_use]
+	pub fn url_prefixes(&self) -> &[String] {
+		&self.config.url_prefixes
+	}
+
 	/// Answers an [`Event::ClipboardRead`] with the data found on the
 	/// selection: `data` is the content of the selected MIME type `mime` (for
 	/// OSC 52 always the text). An empty `data` is a real, empty selection;

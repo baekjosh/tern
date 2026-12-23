@@ -1775,6 +1775,10 @@ fn grid_typed(app: &mut Tern, id: u64) {
 /// ([`routed_link`]), and their `tern.route.open` handlers see the
 /// files.
 pub(super) fn open_url(app: &mut Tern, id: u64, url: &str, mods: stencil_ui::Modifiers) {
+	if stencil_term::is_blocked_url_scheme(url) {
+		tracing::warn!(url, "refused to open link with blocked scheme");
+		return;
+	}
 	// A link in a tmux pane mirror's overlay opens from its host pane.
 	let id = app.session.mirror_host(id).unwrap_or(id);
 	if app.is_embed() || !routed_link(app, id, url, mods) {
@@ -1896,6 +1900,10 @@ pub(crate) fn follow_link(
 	mods: stencil_ui::Modifiers,
 	routes: bool,
 ) {
+	if stencil_term::is_blocked_url_scheme(url) {
+		tracing::warn!(url, "refused to open link with blocked scheme");
+		return;
+	}
 	if url.starts_with('#') {
 		if !reveal_heading(app, id, url) {
 			tracing::debug!(fragment = url, "no heading the link names in the pane");

@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+- Detect custom URL schemes in terminal output by listing them in `extra_url_schemes` in `settings.json`
+
 ## 1.0.3
 
 ### Added
