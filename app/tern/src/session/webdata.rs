@@ -169,6 +169,19 @@ pub fn space_key() -> String {
 	format!("{key:032x}")
 }
 
+/// The store `data` names for a block on this machine in directory `cwd`
+/// and session keyed `space`.
+pub fn local_profile(data: &BrowserData, cwd: &Path, space: &str) -> WebProfile {
+	match data {
+		BrowserData::Shared => WebProfile::Default,
+		BrowserData::Repository => {
+			Store::Repository { host: None, root: repository_root(cwd) }.profile()
+		},
+		BrowserData::Session => Store::Session(space.to_owned()).profile(),
+		BrowserData::Profile(name) => Store::Named(name.clone()).profile(),
+	}
+}
+
 impl Session {
 	/// The store a new browser block in directory `cwd` on host `host`
 	/// starts in, as [`Settings::browser_data`] says ([`Self::data_profile`]
@@ -177,6 +190,28 @@ impl Session {
 	/// [`Settings::browser_data`]: crate::settings::Settings::browser_data
 	pub fn new_page_profile(&self, cwd: &Path, host: HostId) -> WebProfile {
 		self.data_profile(&self.settings.browser_data, cwd, host, &self.current_space().key)
+	}
+
+	/// The store a new browser block opened for `host` (from `anchor`, if
+	/// given and on `host`) starts in, as [`Settings::browser_data`] says.
+	///
+	/// [`Settings::browser_data`]: crate::settings::Settings::browser_data
+	pub fn page_profile_for(&self, host: HostId, anchor: Option<u64>) -> WebProfile {
+		let pane = anchor
+			.filter(|&id| hosts::host_of(id) == host)
+			.and_then(|id| self.pane(id))
+			.or_else(|| self.focused().filter(|p| hosts::host_of(p.id) == host));
+		let cwd = match pane {
+			Some(pane) => self.inherited_dir(pane),
+			None if host == hosts::LOCAL => self.local_home(),
+			None => hosts::remote_home(),
+		};
+		let space = pane
+			.and_then(|p| self.pane_space(p.id))
+			.and_then(|s| self.space_of(s))
+			.or_else(|| self.spaces.iter().find(|s| hosts::host_of(s.id) == host))
+			.unwrap_or_else(|| self.current_space());
+		self.data_profile(&self.settings.browser_data, &cwd, host, &space.key)
 	}
 
 	/// The store a page scripts open over block `owner` naming none starts

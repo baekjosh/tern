@@ -1,6 +1,7 @@
-//! `tern open [--wait] PATH[:LINE[:COL]]…`: files in file blocks of the
-//! running Tern, so `EDITOR='tern open --wait'` edits a `git commit`
-//! message in a block beside the shell that asked.
+//! `tern open [--wait] PATH[:LINE[:COL]]|URL…`: files in file blocks and
+//! `http(s)` URLs in browser blocks of the running Tern, so
+//! `EDITOR='tern open --wait'` edits a `git commit` message in a block beside
+//! the shell that asked.
 //!
 //! Where a request goes: a pane of a window that runs its programs itself
 //! (a headless `tern serve`, a window whose daemon is unavailable) has
@@ -87,10 +88,12 @@ const MAX_REQUEST: u64 = 1 << 20;
 /// Most replies queued for one client before its slow connection is dropped.
 const MAX_REPLIES: usize = 64;
 
-/// A file to open and where to put the caret.
+pub use crate::session::{has_http_scheme, normalize_http_url};
+
+/// A file or `http(s)` URL to open, and where to put the caret for files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
-	/// Its absolute path.
+	/// Its absolute path, or normalized `http(s)` URL.
 	pub path: String,
 	/// The line (1-based).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,11 +104,19 @@ pub struct Target {
 }
 
 impl Target {
-	/// `word` (`PATH[:LINE[:COL]]`, relative to `cwd`): a file literally
-	/// called `a.rs:3` is that file; otherwise numeric suffixes are the line
-	/// and column. The path is made absolute and, when it exists,
-	/// canonical (a new file's directory is).
-	pub fn parse(word: &str, cwd: &Path) -> Self {
+	/// `word` (`PATH[:LINE[:COL]]`, relative to `cwd`, or an `http://` /
+	/// `https://` URL): valid HTTP(S) URLs are normalized as-is without path
+	/// resolution; a file literally called `a.rs:3` is that file; otherwise
+	/// numeric suffixes are the line and column. The path is made absolute and,
+	/// when it exists, canonical (a new file's directory is).
+	///
+	/// # Errors
+	/// When `word` starts with `http://` or `https://` but is not a valid URL.
+	pub fn parse(word: &str, cwd: &Path) -> Result<Self, String> {
+		if has_http_scheme(word) {
+			let url = normalize_http_url(word)?;
+			return Ok(Self { path: url, line: None, col: None });
+		}
 		let absolute = |p: &str| {
 			let path = cwd.join(p);
 			let canonical = dunce::canonicalize(&path).ok().or_else(|| {
@@ -124,7 +135,7 @@ impl Target {
 			let (last, middle, first) = (parts.next(), parts.next(), parts.next());
 			match (first, middle.and_then(number), last.and_then(number)) {
 				(Some(path), Some(line), Some(col)) if !path.is_empty() => {
-					return Self { path: absolute(path), line: Some(line), col: Some(col) };
+					return Ok(Self { path: absolute(path), line: Some(line), col: Some(col) });
 				},
 				_ => {},
 			}
@@ -132,10 +143,17 @@ impl Target {
 				&& let Some(line) = number(line)
 				&& !path.is_empty()
 			{
-				return Self { path: absolute(path), line: Some(line), col: None };
+				return Ok(Self { path: absolute(path), line: Some(line), col: None });
 			}
 		}
-		Self { path: absolute(word), line: None, col: None }
+		Ok(Self { path: absolute(word), line: None, col: None })
+	}
+
+	/// The target URL when this target is an `http://` or `https://` address
+	/// rather than a filesystem path.
+	pub fn url(&self) -> Option<&str> {
+		(self.line.is_none() && self.col.is_none() && has_http_scheme(&self.path))
+			.then_some(self.path.as_str())
 	}
 
 	/// The caret target, 0-based.
@@ -891,7 +909,8 @@ fn in_daemon(
 	let launched = !script.viewed();
 	if launched {
 		let dir = files
-			.first()
+			.iter()
+			.find(|f| f.url().is_none())
 			.and_then(|f| Path::new(&f.path).parent().map(Path::to_path_buf))
 			.unwrap_or_else(crate::session::home_dir);
 		launch_window(&dir)
@@ -1041,26 +1060,66 @@ mod tests {
 		let dir = std::fs::canonicalize(tmp.path()).expect("canonical");
 		let at = |p: &str| dir.join(p).to_string_lossy().into_owned();
 		std::fs::write(dir.join("a.rs"), "").expect("write");
-		assert_eq!(Target::parse("a.rs:12:3", &dir), Target {
+		assert_eq!(Target::parse("a.rs:12:3", &dir).expect("parsed"), Target {
 			path: at("a.rs"),
 			line: Some(12),
 			col:  Some(3),
 		});
-		assert_eq!(Target::parse("a.rs:12", &dir), Target {
+		assert_eq!(Target::parse("a.rs:12", &dir).expect("parsed"), Target {
 			path: at("a.rs"),
 			line: Some(12),
 			col:  None,
 		});
-		assert_eq!(Target::parse("a.rs:12", &dir).goto(), Some((11, 0)));
+		assert_eq!(Target::parse("a.rs:12", &dir).expect("parsed").goto(), Some((11, 0)));
 		// A new file, and one whose name ends in a number.
-		assert_eq!(Target::parse("new.txt", &dir), Target {
+		assert_eq!(Target::parse("new.txt", &dir).expect("parsed"), Target {
 			path: at("new.txt"),
 			line: None,
 			col:  None,
 		});
 		std::fs::write(dir.join("b:7"), "").expect("write");
-		assert_eq!(Target::parse("b:7", &dir), Target { path: at("b:7"), line: None, col: None });
-		assert_eq!(Target::parse("c:x", &dir).path, at("c:x"));
+		assert_eq!(Target::parse("b:7", &dir).expect("parsed"), Target {
+			path: at("b:7"),
+			line: None,
+			col:  None,
+		});
+		assert_eq!(Target::parse("c:x", &dir).expect("parsed").path, at("c:x"));
+	}
+
+	#[test]
+	fn a_target_recognizes_and_normalizes_http_urls_and_rejects_malformed_ones() {
+		let tmp = tempfile::tempdir().expect("tmp");
+		let dir = std::fs::canonicalize(tmp.path()).expect("canonical");
+
+		let example = Target::parse("https://example.com", &dir).expect("valid https url");
+		assert_eq!(example, Target {
+			path: String::from("https://example.com/"),
+			line: None,
+			col:  None,
+		});
+		assert_eq!(example.url(), Some("https://example.com/"));
+
+		let normalized = Target::parse("HTTPS://EXAMPLE.COM:443", &dir).expect("normalized");
+		assert_eq!(normalized.url(), Some("https://example.com/"));
+
+		let local = Target::parse("http://localhost:3000/app?x=1#top", &dir).expect("port kept");
+		assert_eq!(local.url(), Some("http://localhost:3000/app?x=1#top"));
+		assert_eq!(local.line, None, "URL port must not be parsed as a file line number");
+
+		let default_port = Target::parse("http://example.com:80/a", &dir).expect("default port");
+		assert_eq!(default_port.url(), Some("http://example.com/a"));
+
+		for bad in [
+			"http://",
+			"https://",
+			"http://:80",
+			"https://bad host/path",
+			"https://example.com/a b",
+			"http://example.com:99999",
+			"https://example.com/\n",
+		] {
+			assert!(Target::parse(bad, &dir).is_err(), "{bad:?} should be rejected");
+		}
 	}
 
 	#[test]

@@ -1280,3 +1280,91 @@ fn agents_wait_does_not_print_the_previous_reply_while_a_prompt_is_queued() {
 		});
 	assert_eq!(printed(&output), "new reply\n");
 }
+
+#[test]
+fn open_handles_http_urls_reuses_matching_browser_blocks_and_preserves_files() {
+	let d = daemon("open-url");
+	let (_session, shell) = window(&d.socket);
+	let tmp = tempfile::tempdir().expect("tmp");
+	let file = std::fs::canonicalize(tmp.path())
+		.expect("canonical")
+		.join("notes.txt");
+	std::fs::write(&file, "one\ntwo\nthree\n").expect("write");
+	let file_arg = format!("{}:2", file.display());
+
+	// Opening an HTTP(S) URL creates a browser block in the daemon structure.
+	let first = json_of(&d.socket, &["open", "https://example.com", "--json"]);
+	let first_id = first["blocks"][0].as_u64().expect("browser block id");
+	let ls = json_of(&d.socket, &["ls", "--json"]);
+	let blocks = ls["sessions"][0]["tabs"][0]["blocks"]
+		.as_array()
+		.expect("blocks");
+	assert!(
+		blocks
+			.iter()
+			.any(|b| b["id"] == first_id && b["browser"] == "https://example.com/"),
+		"opened browser block should be listed: {ls:#}"
+	);
+
+	// Opening the same URL again (with equivalent normalization) reuses the
+	// existing browser block and focuses it instead of creating a duplicate.
+	ok(&d.socket, &["focus", &shell.to_string()]);
+	let second = json_of(&d.socket, &["open", "HTTPS://EXAMPLE.COM:443/", "--json"]);
+	assert_eq!(second["blocks"], json!([first_id]), "matching URL must reuse existing pane");
+	let ls = json_of(&d.socket, &["ls", "--json"]);
+	let browser_ids: Vec<u64> = ls["sessions"][0]["tabs"][0]["blocks"]
+		.as_array()
+		.expect("blocks")
+		.iter()
+		.filter(|b| b["browser"].is_string())
+		.filter_map(|b| b["id"].as_u64())
+		.collect();
+	assert_eq!(browser_ids, vec![first_id]);
+	assert!(
+		ls["sessions"][0]["tabs"][0]["blocks"]
+			.as_array()
+			.expect("blocks")
+			.iter()
+			.any(|b| b["id"] == first_id && b["focused"] == true),
+		"reused browser block must be focused: {ls:#}"
+	);
+
+	// A different URL creates a new browser block.
+	let other = json_of(&d.socket, &["open", "https://example.org/docs", "--json"]);
+	let other_id = other["blocks"][0].as_u64().expect("second browser block");
+	assert_ne!(other_id, first_id);
+
+	// Explicit --tab creates a new browser block in a new tab instead of
+	// reusing.
+	let tabbed = json_of(&d.socket, &["open", "--tab", "https://example.com", "--json"]);
+	let tabbed_id = tabbed["blocks"][0].as_u64().expect("tabbed browser block");
+	assert_ne!(tabbed_id, first_id);
+	let ls = json_of(&d.socket, &["ls", "--json"]);
+	assert_eq!(ls["sessions"][0]["tabs"].as_array().expect("tabs").len(), 2);
+
+	// Malformed http(s) URLs fail cleanly with exit code 2 (usage error).
+	let invalid = tern(&d.socket, &["open", "https://"]);
+	assert_eq!(
+		invalid.status.code(),
+		Some(2),
+		"malformed URL must fail with usage error: {}",
+		String::from_utf8_lossy(&invalid.stderr)
+	);
+
+	// Existing file-path `tern open PATH:LINE` behavior is preserved.
+	let opened_file = json_of(&d.socket, &["open", &file_arg, "--json"]);
+	let file_id = opened_file["blocks"][0].as_u64().expect("file block id");
+	let ls = json_of(&d.socket, &["ls", "--json"]);
+	let all_blocks: Vec<&Value> = ls["sessions"][0]["tabs"]
+		.as_array()
+		.expect("tabs")
+		.iter()
+		.flat_map(|t| t["blocks"].as_array().expect("blocks"))
+		.collect();
+	assert!(
+		all_blocks
+			.iter()
+			.any(|b| b["id"] == file_id && b["file"] == file.to_string_lossy().as_ref()),
+		"file open must still create a file block: {ls:#}"
+	);
+}

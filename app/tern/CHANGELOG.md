@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+- `tern open` opens `http://` and `https://` URLs in browser blocks and focuses an existing matching pane on the same host and profile instead of duplicating it
+
 ## 1.0.3
 
 ### Added

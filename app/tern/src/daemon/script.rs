@@ -1783,6 +1783,16 @@ impl Script {
 		let mut blocks = Vec::with_capacity(files.len());
 		let mut last: Option<u64> = None;
 		for target in files {
+			if let Some(raw_url) = target.url() {
+				let url = open::normalize_http_url(raw_url)
+					.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+				let (id, reused) = self.place_browser(url, place, anchor, last, settings);
+				if !reused {
+					last = Some(id);
+				}
+				blocks.push(id);
+				continue;
+			}
 			let path = Path::new(&target.path);
 			match classify_target(path, target.goto().is_some(), &settings.sqlite) {
 				TargetKind::Profile => {
@@ -2133,6 +2143,80 @@ impl Script {
 		(id, false)
 	}
 
+	/// Puts a browser block on normalized `url` where `place` says (after
+	/// `last` in a batch, else beside `anchor`, else in a tab of its own),
+	/// reusing an existing tabbed browser block with the same website data
+	/// profile and normalized URL for [`open::Place::Default`] and
+	/// [`open::Place::Preview`]. Returns the block and whether it was reused.
+	fn place_browser(
+		&mut self,
+		url: String,
+		place: open::Place,
+		anchor: Option<u64>,
+		last: Option<u64>,
+		settings: &crate::settings::Settings,
+	) -> (u64, bool) {
+		let cwd = anchor
+			.and_then(|a| self.structure.panes.iter().find(|p| p.id == a))
+			.map_or_else(crate::session::home_dir, |p| p.cwd.clone());
+		let space_id = match anchor.and_then(|a| self.structure.tab_of(a)) {
+			Some(at) => self.structure.tabs[at].space,
+			None => self.home_space(),
+		};
+		let space_key = self
+			.structure
+			.spaces
+			.iter()
+			.find(|s| s.id == space_id)
+			.map_or_default(|s| s.key.clone());
+		let profile =
+			crate::session::webdata::local_profile(&settings.browser_data, &cwd, &space_key);
+		let reuse = matches!(place, open::Place::Default | open::Place::Preview)
+			.then(|| self.structure.showing_browser(&url, &profile))
+			.flatten();
+		if let Some(id) = reuse {
+			return (id, true);
+		}
+		let id = self.id();
+		let (profile_name, private) = match profile {
+			stencil_webview::WebProfile::Named(name) => (Some(name), false),
+			stencil_webview::WebProfile::Private => (None, true),
+			stencil_webview::WebProfile::Default => (None, false),
+		};
+		let pane = SavedPane {
+			id,
+			cwd,
+			command: None,
+			browser: Some(url),
+			profile: profile_name,
+			private,
+			zoom: None,
+			sent: 0,
+			tabs: None,
+			file: None,
+			procs: None,
+			git: None,
+			sqlite: None,
+			notebook: None,
+			disasm: None,
+			explorer: None,
+			github: None,
+			board: None,
+			canvas: None,
+			screen: None,
+			profiler: None,
+			carly: false,
+			chooser: false,
+			workplane: None,
+			restored: false,
+			note: None,
+			plugin: None,
+			end_on_success: false,
+		};
+		self.place_pane(pane, place, anchor, last);
+		(id, false)
+	}
+
 	/// Puts new `pane` where `place` says: after `last` (the block before
 	/// it in a batch), else beside `anchor` (a split, unless a tab is
 	/// asked for), else in a tab of its own.
@@ -2211,9 +2295,13 @@ impl Script {
 			self.reload()?;
 			let structure = &self.structure;
 			watches.retain_mut(|w| {
-				let file = structure
+				let pane = structure
 					.tab_of(w.block)
-					.and_then(|_| structure.panes.iter().find(|p| p.id == w.block))
+					.and_then(|_| structure.panes.iter().find(|p| p.id == w.block));
+				if w.path.to_str().is_some_and(open::has_http_scheme) {
+					return pane.is_some_and(|p| p.browser.is_some());
+				}
+				let file = pane
 					.and_then(|p| p.file.as_ref())
 					.filter(|f| w.shows(Path::new(&f.path)));
 				if let Some(file) = file {
@@ -3253,6 +3341,27 @@ impl Structure {
 		self
 			.tab_of(pane)
 			.map_or(pane, |at| self.tabs[at].leaf_of(pane))
+	}
+
+	/// The browser block of a tab showing normalized `url` in `profile`'s
+	/// website data store, preferring the tab shown.
+	fn showing_browser(&self, url: &str, profile: &stencil_webview::WebProfile) -> Option<u64> {
+		let shows = |p: &&SavedPane| {
+			self.tab_of(p.id).is_some()
+				&& p.web_profile() == *profile
+				&& p
+					.browser
+					.as_deref()
+					.and_then(|u| open::normalize_http_url(u).ok())
+					.is_some_and(|u| u == url)
+		};
+		let shown = self.shown_tab_of(self.space);
+		self
+			.panes
+			.iter()
+			.filter(shows)
+			.min_by_key(|p| self.tab_of(p.id) != shown)
+			.map(|p| p.id)
 	}
 
 	/// The file block of a tab showing the file at `path`, preferring
