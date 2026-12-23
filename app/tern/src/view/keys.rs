@@ -646,6 +646,7 @@ fn editor_claim(mode: Mode, action: &Action) -> Option<bool> {
 		| Action::FindStep(_)
 		| Action::Run(
 			Command::InspectPage
+			| Command::AppMode
 			| Command::KeepQuick
 			| Command::FocusGlance
 			| Command::ReleaseScreen
@@ -696,6 +697,7 @@ struct Here<'a> {
 	embed:        bool,
 	over_stage:   bool,
 	browser:      bool,
+	app_mode:     bool,
 	file:         Option<Mode>,
 	procs:        bool,
 	git:          bool,
@@ -725,6 +727,7 @@ impl<'a> Here<'a> {
 			embed: app.is_embed(),
 			over_stage: over_stage(app),
 			browser: super::browser::focused(app),
+			app_mode: super::browser::focused_app_mode(app),
 			file,
 			// Task-manager and profile blocks have no terminal content.
 			procs: super::procs::focused(app) || super::profiler::focused(app),
@@ -807,6 +810,7 @@ fn applies_at(app: &Tern, here: &Here<'_>, action: &Action) -> bool {
 	}
 	let Here {
 		browser,
+		app_mode,
 		file,
 		procs,
 		git,
@@ -857,8 +861,11 @@ fn applies_at(app: &Tern, here: &Here<'_>, action: &Action) -> bool {
 		// In a chat with a glance; elsewhere ⌘. stays the view's or the
 		// program's.
 		Action::Run(Command::FocusGlance) => super::surface::has_glance(app),
-		Action::Run(Command::FocusAddress) => browser || file.is_some(),
+		Action::Run(Command::FocusAddress) => (browser && !app_mode) || file.is_some(),
 		Action::Run(Command::InspectPage) => browser,
+		Action::Run(Command::AppMode) => super::browser::can_focused_app_mode(app),
+		// In App Mode, pass ⌘D, ⌘[, and ⌘] straight to the web app.
+		Action::Run(Command::SplitRight | Command::PrevPane | Command::NextPane) => !app_mode,
 		// Only while a screen block drives its host; elsewhere the program
 		// gets the keys.
 		Action::Run(Command::ReleaseScreen) => super::screen::controlled(app),
@@ -943,10 +950,14 @@ fn applies_at(app: &Tern, here: &Here<'_>, action: &Action) -> bool {
 		Action::Run(Command::InsertPath) => {
 			file.is_none_or(Mode::is_text) && draft.is_none() && !browser && !git && !screen
 		},
-		// Images and PDFs zoom with the font size keys; a screen's host gets
-		// them.
+		// Images and PDFs zoom with the font size keys; a screen's host and an
+		// App Mode web app get them directly.
 		Action::Run(Command::FontUp | Command::FontDown | Command::FontReset) => {
-			!matches!(file, Some(Mode::Image | Mode::Pdf)) && !sql_editor && !cell_editor && !screen
+			!app_mode
+				&& !matches!(file, Some(Mode::Image | Mode::Pdf))
+				&& !sql_editor
+				&& !cell_editor
+				&& !screen
 		},
 		// A task-manager block copies its selected rows and finds with its
 		// filter; a screen block copies on its host.
@@ -954,7 +965,9 @@ fn applies_at(app: &Tern, here: &Here<'_>, action: &Action) -> bool {
 		Action::Run(Command::Copy) => {
 			!browser && file.is_none() && draft.is_none() && !git && !super::surface::doc_editing(app)
 		},
-		Action::Run(Command::Find) => file.is_none() && draft.is_none() && !git && !screen && !disasm,
+		Action::Run(Command::Find) => {
+			!app_mode && file.is_none() && draft.is_none() && !git && !screen && !disasm
+		},
 		// A screen block pastes on its host; a focused text field takes the
 		// editor's paste.
 		Action::Run(Command::Paste) => {
@@ -1009,12 +1022,15 @@ fn applies_at(app: &Tern, here: &Here<'_>, action: &Action) -> bool {
 		// `git` ([`in_git`]) already read.
 		Action::Git(key) => git && git::applies(app, *key),
 		// In the browser block itself, not the Files pane beside it; its
-		// tab keys only once it has tabs.
+		// tab keys only once it has tabs. In App Mode, pass back/forward/find
+		// and tab keys through so the web app owns ⌘[, ⌘], Ctrl+F and Tern
+		// keeps ⌘W / ⌘T.
 		Action::Browser(key) => {
 			browser
 				&& !git
 				&& !super::files::has_focus(app)
-				&& (!key.on_tabs() || super::browser::tabbed(app))
+				&& (!app_mode || matches!(key, super::keymap::BrowserKey::Reload))
+				&& (!key.on_tabs() || (!app_mode && super::browser::tabbed(app)))
 		},
 		Action::FindStep(_) => file.is_none() && find::is_open(app),
 		Action::Send(_) => grid,

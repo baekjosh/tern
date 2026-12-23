@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+- **App Mode for browser blocks**: hide the browser toolbar and tab strip while locked to the current origin (auto-exits on cross-origin navigation, passes app chords like ⌘D, ⌘F, ⌘L, and ⌘+/−/0 through to the page)
+
 ## 1.0.3
 
 ### Added

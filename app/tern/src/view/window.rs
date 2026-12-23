@@ -397,14 +397,14 @@ fn build_menu_bar(app: &Tern, mac: bool) -> Menu {
 	file_menu = file_menu.role(Role::Close);
 
 	let shell_menu = Menu::new()
-		.item(cmd_item(Command::SplitRight))
+		.item(cmd_item(Command::SplitRight).enabled(!menu_declines(app, Command::SplitRight)))
 		.item(cmd_item(Command::SplitDown))
 		.item(cmd_item(Command::Zoom))
 		.separator()
 		.item(cmd_item(Command::NextTab))
 		.item(cmd_item(Command::PrevTab))
 		.separator()
-		.item(cmd_item(Command::Find));
+		.item(cmd_item(Command::Find).enabled(!menu_declines(app, Command::Find)));
 
 	let view_menu = Menu::new()
 		.item(cmd_item(Command::ShowCommands))
@@ -499,6 +499,12 @@ fn update_item(app: &Tern) -> Option<Action> {
 #[cfg(not(desktop))]
 const fn update_item(_app: &Tern) -> Option<Action> {
 	None
+}
+
+/// Whether the native menu bar declines `command` for the focused block so its
+/// key equivalent reaches the page instead (App Mode: `⌘D`, `⌘F`).
+pub fn menu_declines(app: &Tern, command: Command) -> bool {
+	super::browser::focused_app_mode(app) && matches!(command, Command::SplitRight | Command::Find)
 }
 
 /// A menu item driven directly by `command`'s id, label, and bound keys.
@@ -1501,7 +1507,9 @@ impl Doc for Tern {
 				super::notebook::menu_action(self, id);
 			},
 			_ => {
-				if let Some(command) = Command::from_id(id) {
+				if let Some(command) = Command::from_id(id)
+					&& !menu_declines(self, command)
+				{
 					command.run(self);
 				}
 			},

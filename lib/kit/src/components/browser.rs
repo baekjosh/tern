@@ -381,6 +381,82 @@ fn same_origin(a: &str, b: &str) -> bool {
 	origin(a).is_some_and(|a| origin(b).is_some_and(|b| a.eq_ignore_ascii_case(b)))
 }
 
+/// Strict canonical origin for App Mode origin-locking:
+/// - `http://` and `https://`: `scheme://host[:port]` (lowercased, userinfo
+///   stripped, default port 80/443 elided; malformed hosts or ports fail closed
+///   with `None`).
+/// - `file://`: exact file URL without `?query` or `#fragment` (empty path
+///   fails closed with `None`), so same-file SPA hash/query transitions stay in
+///   App Mode while navigations to another file or to `http(s)` exit it.
+/// - Any other scheme (`about:`, `data:`, `javascript:`, blank): `None`.
+pub fn app_origin(url: &str) -> Option<String> {
+	let url = url.trim();
+	let (scheme, rest) = url.split_once("://")?;
+	if scheme.eq_ignore_ascii_case("file") {
+		let path = rest.split(['?', '#']).next().unwrap_or_default();
+		return (!path.is_empty()).then(|| format!("file://{path}"));
+	}
+	let scheme_lower = if scheme.eq_ignore_ascii_case("http") {
+		"http"
+	} else if scheme.eq_ignore_ascii_case("https") {
+		"https"
+	} else {
+		return None;
+	};
+	let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+	let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+	if hostport.is_empty() {
+		return None;
+	}
+	let (host, port) = if let Some(after) = hostport.strip_prefix('[') {
+		let (ipv6, tail) = after.split_once(']')?;
+		if ipv6.is_empty() {
+			return None;
+		}
+		let port = if tail.is_empty() {
+			None
+		} else {
+			let p = tail.strip_prefix(':')?;
+			if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+				return None;
+			}
+			Some(p)
+		};
+		(&hostport[..ipv6.len() + 2], port)
+	} else if let Some((h, p)) = hostport.rsplit_once(':') {
+		if h.is_empty() || h.contains(':') || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+			return None;
+		}
+		(h, Some(p))
+	} else {
+		(hostport, None)
+	};
+	if host.is_empty() || host.chars().any(char::is_whitespace) {
+		return None;
+	}
+	let port = match port {
+		Some(p) => {
+			let n: u16 = p.parse().ok()?;
+			if (scheme_lower == "http" && n == 80) || (scheme_lower == "https" && n == 443) {
+				None
+			} else {
+				Some(n)
+			}
+		},
+		None => None,
+	};
+	let host = host.to_ascii_lowercase();
+	Some(match port {
+		Some(p) => format!("{scheme_lower}://{host}:{p}"),
+		None => format!("{scheme_lower}://{host}"),
+	})
+}
+
+/// Whether two addresses share the same strict App Mode origin.
+pub fn same_app_origin(a: &str, b: &str) -> bool {
+	app_origin(a).is_some_and(|a| app_origin(b).is_some_and(|b| a == b))
+}
+
 /// `input` as a web address when it reads as one, else `None`.
 ///
 /// Kept when it names its scheme, `http://` for this machine (`localhost`
@@ -776,6 +852,8 @@ pub struct BrowserView {
 	predicted: Vec<String>,
 	/// Frozen ([`BrowserView::freeze`]).
 	frozen:    bool,
+	/// App Mode: toolbar and tab strip collapsed (`display: none`).
+	app_mode:  bool,
 	/// A claimed three-finger swipe moves over it ([`swipe`]): its end is
 	/// no discrete swipe.
 	fingers:   bool,
@@ -1157,6 +1235,7 @@ impl BrowserView {
 			typed: String::new(),
 			predicted: Vec::new(),
 			frozen: false,
+			app_mode: false,
 			fingers: false,
 			tabs,
 			views: Vec::new(),
@@ -1346,9 +1425,34 @@ impl BrowserView {
 		self.frozen
 	}
 
+	/// Hides the browser toolbar and tab strip (`display: none`) and aligns
+	/// the loading bar flush at the top when `on` is true.
+	pub fn set_app_mode(&mut self, ui: &mut Document, on: bool) {
+		if self.app_mode == on {
+			return;
+		}
+		self.app_mode = on;
+		ui.toggle_class(self.root, "app-mode", on);
+		if on {
+			if ui.focused() == Some(self.field) {
+				ui.blur();
+			}
+			self.typed.clear();
+			self.close_list(ui);
+		}
+	}
+
+	/// Whether App Mode is active ([`Self::set_app_mode`]).
+	pub const fn app_mode(&self) -> bool {
+		self.app_mode
+	}
+
 	/// Gives the address field keyboard focus with its text selected (the
-	/// app's ⌘L).
+	/// app's ⌘L). No-op while App Mode hides the toolbar.
 	pub fn focus_address(&self, ui: &mut Document) {
+		if self.app_mode {
+			return;
+		}
 		ui.focus(self.field);
 		ui.select_input(self.field);
 	}
@@ -3650,5 +3754,53 @@ mod tests {
 		app.ui.update(0.0);
 		assert_eq!(the_view(&app).tabs().shown().url, "https://a.dev/");
 		assert_ne!(app.ui.focused(), Some(field), "the page takes the keys back");
+	}
+
+	#[test]
+	fn app_origin_compares_strict_scheme_host_port_and_file_paths() {
+		assert_eq!(
+			app_origin("http://localhost:4300/dashboard?tab=1#top").as_deref(),
+			Some("http://localhost:4300")
+		);
+		assert!(same_app_origin("http://localhost:4300/a", "http://LOCALHOST:4300/b?x=1#y"));
+		assert!(same_app_origin("http://example.com:80/a", "http://example.com/b"));
+		assert!(same_app_origin("https://example.com:443/a", "https://example.com/b"));
+		assert!(same_app_origin("http://[::1]:4300/a", "http://[::1]:4300/b"));
+		// Prefix spoofs, port changes, scheme changes, and userinfo spoofs must
+		// fail closed.
+		assert_eq!(app_origin("http://localhost:4300.evil.com/"), None);
+		assert!(!same_app_origin("http://localhost:4300/", "http://localhost:4300.evil.com/"));
+		assert!(!same_app_origin("http://localhost:4300/", "http://localhost:43001/"));
+		assert!(!same_app_origin("http://localhost:4300/", "https://localhost:4300/"));
+		assert!(!same_app_origin("http://localhost:4300/", "http://localhost:4300@evil.com/"));
+		// Non-HTTP file:// keeps same file across hash/query SPA transitions, exits on other files or http(s).
+		assert!(same_app_origin("file:///tmp/app/index.html", "file:///tmp/app/index.html#settings"));
+		assert!(same_app_origin("file:///tmp/app/index.html", "file:///tmp/app/index.html?view=2"));
+		assert!(!same_app_origin("file:///tmp/app/index.html", "file:///tmp/app/other.html"));
+		assert!(!same_app_origin("file:///tmp/app/index.html", "http://localhost:4300/"));
+		assert_eq!(app_origin("file://"), None);
+		assert_eq!(app_origin(""), None);
+		assert_eq!(app_origin("about:blank"), None);
+		assert_eq!(app_origin("data:text/html,hi"), None);
+	}
+
+	#[test]
+	fn app_mode_collapses_toolbar_and_blurs_address_field() {
+		let mut app = app("http://localhost:4300/");
+		let view = app.view.expect("the view");
+		let field = field(&app);
+		app.ui.focus(field);
+		assert_eq!(app.ui.focused(), Some(field));
+		view.with(&mut app.ui, |ui, v| v.set_app_mode(ui, true));
+		app.ui.update(0.0);
+		assert!(app.ui.has_class(view.root(), "app-mode"));
+		assert_ne!(app.ui.focused(), Some(field), "entering App Mode blurs the hidden field");
+		view.with(&mut app.ui, |ui, v| v.focus_address(ui));
+		assert_ne!(app.ui.focused(), Some(field), "focus_address is a no-op in App Mode");
+		view.with(&mut app.ui, |ui, v| v.set_app_mode(ui, false));
+		app.ui.update(0.0);
+		assert!(!app.ui.has_class(view.root(), "app-mode"));
+		view.with(&mut app.ui, |ui, v| v.focus_address(ui));
+		assert_eq!(app.ui.focused(), Some(field));
 	}
 }

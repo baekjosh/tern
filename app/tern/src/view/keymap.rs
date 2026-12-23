@@ -3157,7 +3157,7 @@ mod tests {
 			// Only in a chat with a glance.
 			Action::Run(Command::FocusGlance) => return (&[Place::Terminal], true),
 			Action::Run(Command::FocusAddress) => &[Place::Code, Place::Markdown, Place::Browser],
-			Action::Run(Command::InspectPage) => &[Place::Browser],
+			Action::Run(Command::InspectPage | Command::AppMode) => &[Place::Browser],
 			Action::Run(Command::InsertPath) => &[Place::Terminal, Place::Code, Place::Markdown],
 			Action::Run(
 				Command::Save
