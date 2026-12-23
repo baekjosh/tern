@@ -23,8 +23,8 @@ fn open_window(name: &str) -> Session<Tern> {
 fn app_mode_collapses_toolbar_and_tabs_and_restores_on_cross_origin_navigation() {
 	let mut window = open_window("browser-app-mode-chrome");
 	for line in [
-		r#"browser open "http://localhost:4300/dashboard""#,
-		r#"webview ".tn-pane.on .kit-web-page" url "http://localhost:4300/dashboard""#,
+		r#"browser open "http://localhost:3000/dashboard""#,
+		r#"webview ".tn-pane.on .kit-web-page" url "http://localhost:3000/dashboard""#,
 		r#"webview ".tn-pane.on .kit-web-page" title "Local App""#,
 		r#"webview ".tn-pane.on .kit-web-page" loading 0.5"#,
 	] {
@@ -66,14 +66,14 @@ fn app_mode_collapses_toolbar_and_tabs_and_restores_on_cross_origin_navigation()
 	);
 
 	// Same-origin navigation keeps App Mode active.
-	run(&mut window, r#"webview ".tn-pane.on .kit-web-page" url "http://localhost:4300/settings""#);
+	run(&mut window, r#"webview ".tn-pane.on .kit-web-page" url "http://localhost:3000/settings""#);
 	assert!(tern::view::browser::focused_app_mode(window.app()), "same origin keeps App Mode");
 
 	// Navigating to a prefix-spoofed or external origin exits App Mode and
 	// restores the toolbar immediately.
 	run(
 		&mut window,
-		r#"webview ".tn-pane.on .kit-web-page" url "http://localhost:4300.evil.com/phish""#,
+		r#"webview ".tn-pane.on .kit-web-page" url "http://localhost:3000.example.com/phish""#,
 	);
 	assert!(
 		!tern::view::browser::focused_app_mode(window.app()),

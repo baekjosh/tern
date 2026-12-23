@@ -3759,25 +3759,25 @@ mod tests {
 	#[test]
 	fn app_origin_compares_strict_scheme_host_port_and_file_paths() {
 		assert_eq!(
-			app_origin("http://localhost:4300/dashboard?tab=1#top").as_deref(),
-			Some("http://localhost:4300")
+			app_origin("http://localhost:3000/dashboard?tab=1#top").as_deref(),
+			Some("http://localhost:3000")
 		);
-		assert!(same_app_origin("http://localhost:4300/a", "http://LOCALHOST:4300/b?x=1#y"));
+		assert!(same_app_origin("http://localhost:3000/a", "http://LOCALHOST:3000/b?x=1#y"));
 		assert!(same_app_origin("http://example.com:80/a", "http://example.com/b"));
 		assert!(same_app_origin("https://example.com:443/a", "https://example.com/b"));
-		assert!(same_app_origin("http://[::1]:4300/a", "http://[::1]:4300/b"));
+		assert!(same_app_origin("http://[::1]:3000/a", "http://[::1]:3000/b"));
 		// Prefix spoofs, port changes, scheme changes, and userinfo spoofs must
 		// fail closed.
-		assert_eq!(app_origin("http://localhost:4300.evil.com/"), None);
-		assert!(!same_app_origin("http://localhost:4300/", "http://localhost:4300.evil.com/"));
-		assert!(!same_app_origin("http://localhost:4300/", "http://localhost:43001/"));
-		assert!(!same_app_origin("http://localhost:4300/", "https://localhost:4300/"));
-		assert!(!same_app_origin("http://localhost:4300/", "http://localhost:4300@evil.com/"));
+		assert_eq!(app_origin("http://localhost:3000.example.com/"), None);
+		assert!(!same_app_origin("http://localhost:3000/", "http://localhost:3000.example.com/"));
+		assert!(!same_app_origin("http://localhost:3000/", "http://localhost:30001/"));
+		assert!(!same_app_origin("http://localhost:3000/", "https://localhost:3000/"));
+		assert!(!same_app_origin("http://localhost:3000/", "http://localhost:3000@example.com/"));
 		// Non-HTTP file:// keeps same file across hash/query SPA transitions, exits on other files or http(s).
 		assert!(same_app_origin("file:///tmp/app/index.html", "file:///tmp/app/index.html#settings"));
 		assert!(same_app_origin("file:///tmp/app/index.html", "file:///tmp/app/index.html?view=2"));
 		assert!(!same_app_origin("file:///tmp/app/index.html", "file:///tmp/app/other.html"));
-		assert!(!same_app_origin("file:///tmp/app/index.html", "http://localhost:4300/"));
+		assert!(!same_app_origin("file:///tmp/app/index.html", "http://localhost:3000/"));
 		assert_eq!(app_origin("file://"), None);
 		assert_eq!(app_origin(""), None);
 		assert_eq!(app_origin("about:blank"), None);
@@ -3786,7 +3786,7 @@ mod tests {
 
 	#[test]
 	fn app_mode_collapses_toolbar_and_blurs_address_field() {
-		let mut app = app("http://localhost:4300/");
+		let mut app = app("http://localhost:3000/");
 		let view = app.view.expect("the view");
 		let field = field(&app);
 		app.ui.focus(field);

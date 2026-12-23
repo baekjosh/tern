@@ -1757,9 +1757,9 @@ fn a_sent_tab_opens_with_its_splits_sizes_focus_name_and_color() {
 #[test]
 fn browser_app_mode_round_trips_omits_false_and_fails_closed_on_remote_hosts() {
 	let mut s = Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
-	let normal = s.new_browser("http://localhost:4300/a", crate::session::file::Where::Beside);
+	let normal = s.new_browser("http://localhost:3000/a", crate::session::file::Where::Beside);
 	let app_pane =
-		s.new_browser("http://localhost:4300/dashboard", crate::session::file::Where::Beside);
+		s.new_browser("http://localhost:3000/dashboard", crate::session::file::Where::Beside);
 	assert!(s.set_app_mode(app_pane, true));
 	assert!(s.is_app_mode(app_pane));
 	assert!(!s.is_app_mode(normal));
@@ -1788,11 +1788,11 @@ fn browser_app_mode_round_trips_omits_false_and_fails_closed_on_remote_hosts() {
 
 	let restored_local = saved_app.pane(LOCAL, app_pane);
 	assert!(restored_local.app_mode());
-	assert_eq!(restored_local.app_origin(), Some("http://localhost:4300"));
+	assert_eq!(restored_local.app_origin(), Some("http://localhost:3000"));
 
 	// Older structures without app_mode default to false.
 	let old: SavedPane = serde_json::from_str(
-		r#"{"id":1,"cwd":"/tmp","command":null,"browser":"http://localhost:4300/"}"#,
+		r#"{"id":1,"cwd":"/tmp","command":null,"browser":"http://localhost:3000/"}"#,
 	)
 	.expect("older pane parses");
 	assert!(!old.app_mode);
@@ -1812,7 +1812,7 @@ fn browser_app_mode_syncs_across_windows_on_same_origin_and_exits_on_mismatch() 
 	let mut a = attached(dir.path());
 	let b = attached(dir.path());
 
-	let web = a.new_browser("http://localhost:4300/home", crate::session::file::Where::Beside);
+	let web = a.new_browser("http://localhost:3000/home", crate::session::file::Where::Beside);
 	let mut saved = SavedPane::of(a.pane(web).expect("pane"), native(web));
 	assert!(!saved.app_mode);
 
@@ -1828,7 +1828,7 @@ fn browser_app_mode_syncs_across_windows_on_same_origin_and_exits_on_mismatch() 
 	saved.app_mode = true;
 	let synced = restore_pane(LOCAL, saved.clone(), &mut old, &client, &config);
 	assert!(synced.app_mode());
-	assert_eq!(synced.app_origin(), Some("http://localhost:4300"));
+	assert_eq!(synced.app_origin(), Some("http://localhost:3000"));
 
 	// If window B itself navigated to a different origin, it must NOT enter App
 	// Mode.

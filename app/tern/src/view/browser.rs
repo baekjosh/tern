@@ -1545,7 +1545,7 @@ mod tests {
 		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
 		let id = app
 			.session
-			.new_browser("http://localhost:4300/dashboard", Where::Tab);
+			.new_browser("http://localhost:3000/dashboard", Where::Tab);
 		app.render();
 
 		assert!(set_app_mode(&mut app, id, true));
@@ -1557,7 +1557,7 @@ mod tests {
 			&mut app,
 			id,
 			0,
-			&WebEvent::Url(String::from("http://localhost:4300/settings?tab=2#top")),
+			&WebEvent::Url(String::from("http://localhost:3000/settings?tab=2#top")),
 		);
 		assert!(app_mode_active(&app, id), "same origin keeps App Mode");
 
@@ -1566,20 +1566,20 @@ mod tests {
 			&mut app,
 			id,
 			0,
-			&WebEvent::Url(String::from("http://localhost:4300.evil.com/login")),
+			&WebEvent::Url(String::from("http://localhost:3000.example.com/login")),
 		);
 		assert!(!app_mode_active(&app, id), "prefix spoof must exit App Mode");
 		assert!(!web(&app, id).is_some_and(|w| app.ui.has_class(w.root(), "app-mode")));
 
-		// Re-enter on http://localhost:4300, then test different port and different scheme.
-		app.session.navigate(id, "http://localhost:4300/home");
+		// Re-enter on http://localhost:3000, then test different port and different scheme.
+		app.session.navigate(id, "http://localhost:3000/home");
 		assert!(set_app_mode(&mut app, id, true));
-		page_event(&mut app, id, 0, &WebEvent::Url(String::from("http://localhost:4301/home")));
+		page_event(&mut app, id, 0, &WebEvent::Url(String::from("http://localhost:3001/home")));
 		assert!(!app_mode_active(&app, id), "different port exits App Mode");
 
-		app.session.navigate(id, "http://localhost:4300/home");
+		app.session.navigate(id, "http://localhost:3000/home");
 		assert!(set_app_mode(&mut app, id, true));
-		page_event(&mut app, id, 0, &WebEvent::Url(String::from("https://localhost:4300/home")));
+		page_event(&mut app, id, 0, &WebEvent::Url(String::from("https://localhost:3000/home")));
 		assert!(!app_mode_active(&app, id), "different scheme exits App Mode");
 
 		// file:// keeps App Mode on same file hash/query changes, exits on another file or http(s).
@@ -1602,7 +1602,7 @@ mod tests {
 		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
 		let id = app
 			.session
-			.new_browser("http://localhost:4300/", Where::Beside);
+			.new_browser("http://localhost:3000/", Where::Beside);
 		app.render();
 
 		// Entering App Mode works on a normal desktop browser split.
@@ -1619,7 +1619,7 @@ mod tests {
 		// New browser PiP cannot enter App Mode either.
 		let pip = app
 			.session
-			.new_browser_pip("http://localhost:4300/")
+			.new_browser_pip("http://localhost:3000/")
 			.expect("browser pip");
 		assert!(!can_app_mode(&app, pip));
 		assert!(!set_app_mode(&mut app, pip, true));
@@ -1627,7 +1627,7 @@ mod tests {
 		// Phone layout disables App Mode even on a normal tiled browser block.
 		let desktop = app
 			.session
-			.new_browser("http://localhost:4300/", Where::Tab);
+			.new_browser("http://localhost:3000/", Where::Tab);
 		app.render();
 		assert!(set_app_mode(&mut app, desktop, true));
 		assert!(app_mode_active(&app, desktop));
@@ -1650,7 +1650,7 @@ mod tests {
 		let remote_pane = crate::session::Pane::browser(
 			remote_id,
 			std::env::temp_dir(),
-			Tabs::new(Page::new(String::from("http://localhost:4300/"))),
+			Tabs::new(Page::new(String::from("http://localhost:3000/"))),
 		);
 		app.session.panes.push(remote_pane);
 		assert!(!app.session.can_app_mode(remote_id));
@@ -1667,7 +1667,7 @@ mod tests {
 		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
 		let _id = app
 			.session
-			.new_browser("http://localhost:4300/", Where::Tab);
+			.new_browser("http://localhost:3000/", Where::Tab);
 		app.render();
 
 		let cmd = Modifiers { primary: true, ..Modifiers::default() };
