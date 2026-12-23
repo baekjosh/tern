@@ -1,17 +1,6 @@
 # Tern changelog
 
-User-facing changes per released version. New notes go under `## Unreleased`;
-`tools/build/release.sh` turns that into the `## <version>` section of the
-`v<version>` tag it pushes, which CI publishes with the build and the
-Discord build announcement shows. `bun run fix:changelog` moves notes added to
-an already released section back under Unreleased. To write notes,
-`bun tools/build/release-context.ts tern <version>` dumps the version's commits
-and the omp prompts behind them. The file is baked into Tern: after an update,
-the first launch opens the sections since the last version launched as one
-note, each `### <kind>` and its `#### <area>` subsections merged across
-versions (`src/changelog.rs`).
-
-## Unreleased
+User-facing changes per released version. New notes go under `## Unreleased
 
 ### Added
 
@@ -21,6 +10,7 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- Idle omp and agent chats could end at a bare shell prompt instead of going to sleep (Settings › Agents › Hibernate idle panes)
 - Reset Font Size (⌘0, Ctrl+0 on Windows and Linux) also resets a focused browser block's page zoom back to 100%
 
 ## 1.0.3
