@@ -234,7 +234,7 @@ pub fn wheel_magnification(dy: f64) -> f64 {
 
 /// Ctrl+wheel `dy` (DOM px: negative zooms in, positive zooms out) of a
 /// trackpad pinch [`Event::Magnify`](crate::Event::Magnify) `delta`: the
-/// inverse of [`wheel_magnification`] (`-100 * ln(1 + delta)`), matching
+/// inverse of `wheel_magnification` (`-100 * ln(1 + delta)`), matching
 /// Chrome's pinch-to-wheel mapping for web pages. Non-finite inputs return
 /// `0.0`, and `1 + delta` is clamped below at `0.01`.
 #[cfg(any(target_os = "macos", test))]

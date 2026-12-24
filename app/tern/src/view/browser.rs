@@ -1163,6 +1163,13 @@ const fn sheet_covers(_: &Tern) -> bool {
 	false
 }
 
+/// Whether browser trackpad pinch pass-through is active for this process and
+/// settings: requires both the user toggle and a web engine that delivers
+/// page-level pinch input (macOS WPE WebKit).
+pub fn pinch_to_page_active(app: &Tern) -> bool {
+	app.session.settings.browser_pinch_to_page && stencil_platform::webview_pinch_to_page()
+}
+
 /// Applies Tern's policy to the web views on the stage before the window
 /// syncs them.
 ///
@@ -1184,7 +1191,7 @@ pub fn sync(app: &mut Tern) {
 	let away = away(app);
 	let focus = app.session.focus_id();
 	let zoom = super::zoom::factor(app);
-	let pinch_to_page = app.session.settings.browser_pinch_to_page;
+	let pinch_to_page = pinch_to_page_active(app);
 	let Tern { ui, stage, session, pip, automation, .. } = app;
 	let root = stage.root();
 	for i in 0..ui.native_slots().len() {

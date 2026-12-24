@@ -78,7 +78,7 @@ fn browser(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		|s| s.browser_close_on_open,
 		|s, v| s.browser_close_on_open = v,
 	);
-	if cfg!(target_os = "macos") {
+	if stencil_platform::webview_pinch_to_page() {
 		switch(
 			doc,
 			prefs,

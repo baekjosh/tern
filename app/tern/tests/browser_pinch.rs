@@ -7,7 +7,7 @@ use stencil_webview::WebDocument as _;
 use tern::{
 	session::{Pane, Session, file::Where},
 	settings::Settings,
-	view::{Tern, browser, commands::Command, pip, prefs, zoom},
+	view::{Tern, browser, commands::Command, pip, zoom},
 };
 
 fn test_app(pinch_to_page: bool) -> Tern {
@@ -81,26 +81,41 @@ fn magnify_page_is_gated_when_pinch_to_page_is_enabled() {
 	assert_eq!(zoomed, 1.25, "pinching steps page zoom while pass-through is off");
 
 	app.session.settings.browser_pinch_to_page = true;
-	assert!(page_slot(&mut app, id).pinch_to_page);
-	assert!(!pinch_step(&mut app, id, ScrollPhase::Began, 1.0));
-	assert!(!pinch_step(&mut app, id, ScrollPhase::Changed, 1.5));
-	assert!(!pinch_step(&mut app, id, ScrollPhase::Ended, 1.0));
-	let after = app
-		.session
-		.pane(id)
-		.and_then(Pane::page)
-		.expect("page")
-		.zoom;
-	assert_eq!(after, 1.25, "pass-through prevents Tern from stepping page zoom");
+	let supported = stencil_platform::webview_pinch_to_page();
+	assert_eq!(page_slot(&mut app, id).pinch_to_page, supported);
+	if supported {
+		assert!(!pinch_step(&mut app, id, ScrollPhase::Began, 1.0));
+		assert!(!pinch_step(&mut app, id, ScrollPhase::Changed, 1.5));
+		assert!(!pinch_step(&mut app, id, ScrollPhase::Ended, 1.0));
+		let after = app
+			.session
+			.pane(id)
+			.and_then(Pane::page)
+			.expect("page")
+			.zoom;
+		assert_eq!(after, 1.25, "pass-through prevents Tern from stepping page zoom");
+	} else {
+		assert!(pinch_step(&mut app, id, ScrollPhase::Began, 1.0));
+		assert!(pinch_step(&mut app, id, ScrollPhase::Changed, 1.2));
+		assert!(pinch_step(&mut app, id, ScrollPhase::Ended, 1.0));
+		let after = app
+			.session
+			.pane(id)
+			.and_then(Pane::page)
+			.expect("page")
+			.zoom;
+		assert_eq!(after, 1.5, "host zoom stays active whenever page pass-through is unavailable");
+	}
 }
 
 #[test]
 fn non_expanded_pip_and_workplane_keep_pinch_to_page_off() {
 	let mut app = test_app(true);
+	let supported = stencil_platform::webview_pinch_to_page();
 	let term = app.session.focus_id().expect("initial pane");
 	let regular = app.session.new_browser("https://example.com/", Where::Tab);
 	app.render();
-	assert!(page_slot(&mut app, regular).pinch_to_page);
+	assert_eq!(page_slot(&mut app, regular).pinch_to_page, supported);
 
 	let pip_id = app
 		.session
@@ -118,7 +133,11 @@ fn non_expanded_pip_and_workplane_keep_pinch_to_page_off() {
 	pip::toggle_expand(&mut app);
 	app.render();
 	assert!(app.pip.expanded_is(pip_id));
-	assert!(page_slot(&mut app, pip_id).pinch_to_page, "expanded PiP passes pinch to the page");
+	assert_eq!(
+		page_slot(&mut app, pip_id).pinch_to_page,
+		supported,
+		"expanded PiP passes pinch to the page when supported"
+	);
 
 	pip::toggle_expand(&mut app);
 	app.render();
@@ -188,6 +207,8 @@ fn font_reset_resets_focused_browser_page_zoom_only() {
 #[cfg(target_os = "macos")]
 #[test]
 fn prefs_search_pinch_finds_both_switches() {
+	use tern::view::prefs;
+
 	let mut app = test_app(false);
 	app.render();
 	prefs::Script::Search(String::from("pinch"))
@@ -206,10 +227,49 @@ fn prefs_search_pinch_finds_both_switches() {
 		text.iter().any(|t| t.contains("Pinch to zoom text")),
 		"expected Pinch to zoom text in {text:?}"
 	);
-	assert!(
-		text
-			.iter()
-			.any(|t| t.contains("Pass trackpad pinch to web pages")),
-		"expected Pass trackpad pinch to web pages in {text:?}"
+	let has_browser_pinch = text
+		.iter()
+		.any(|t| t.contains("Pass trackpad pinch to web pages"));
+	assert_eq!(
+		has_browser_pinch,
+		stencil_platform::webview_pinch_to_page(),
+		"browser pinch switch follows engine support in {text:?}"
 	);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_wpe_and_system_webkit_engines_gate_pinch_to_page() {
+	// Skip recursion when invoked as the child probe.
+	if std::env::var_os("TERN_PINCH_ENGINE_CHILD").is_some() {
+		return;
+	}
+	let exe = std::env::current_exe().expect("test binary");
+	for (engine, want_supported) in [("wpe", true), ("system", false)] {
+		let out = std::process::Command::new(&exe)
+			.args(["--exact", "browser_pinch::magnify_page_is_gated_when_pinch_to_page_is_enabled"])
+			.env("STENCIL_WEBKIT", engine)
+			.env("TERN_PINCH_ENGINE_CHILD", "1")
+			.output()
+			.expect("run child test");
+		assert!(
+			out.status.success(),
+			"STENCIL_WEBKIT={engine} (want supported={want_supported}) failed:\nstdout: {}\nstderr: \
+			 {}",
+			String::from_utf8_lossy(&out.stdout),
+			String::from_utf8_lossy(&out.stderr),
+		);
+		let prefs_out = std::process::Command::new(&exe)
+			.args(["--exact", "browser_pinch::prefs_search_pinch_finds_both_switches"])
+			.env("STENCIL_WEBKIT", engine)
+			.env("TERN_PINCH_ENGINE_CHILD", "1")
+			.output()
+			.expect("run prefs child test");
+		assert!(
+			prefs_out.status.success(),
+			"prefs under STENCIL_WEBKIT={engine} failed:\nstdout: {}\nstderr: {}",
+			String::from_utf8_lossy(&prefs_out.stdout),
+			String::from_utf8_lossy(&prefs_out.stderr),
+		);
+	}
 }

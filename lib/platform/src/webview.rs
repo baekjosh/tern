@@ -223,6 +223,30 @@ pub fn webview_proxies() -> bool {
 	}
 }
 
+/// Whether this host's web views forward trackpad pinches to web pages
+/// ([`WebViewLook::pinch_to_page`]).
+///
+/// Only macOS WPE WebKit pages translate trackpad pinches to page-level
+/// Ctrl+wheel input; system `WKWebView` and other platforms keep host page
+/// zoom.
+#[cfg_attr(
+	not(target_os = "macos"),
+	expect(
+		clippy::missing_const_for_fn,
+		reason = "macOS checks whether WPE is enabled at run time"
+	)
+)]
+pub fn webview_pinch_to_page() -> bool {
+	#[cfg(target_os = "macos")]
+	{
+		crate::mac::wpe::enabled()
+	}
+	#[cfg(not(target_os = "macos"))]
+	{
+		false
+	}
+}
+
 /// What a web view's page needs of the engine that draws it
 /// ([`Host::create_webview`](crate::Host::create_webview)).
 ///

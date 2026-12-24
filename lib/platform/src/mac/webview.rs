@@ -1027,12 +1027,6 @@ impl Entry {
 			if (self.web.pageZoom() - look.page_zoom).abs() > 1e-6 {
 				self.web.setPageZoom(look.page_zoom);
 			}
-			if self.web.allowsMagnification() != look.pinch_to_page {
-				self.web.setAllowsMagnification(look.pinch_to_page);
-				if !look.pinch_to_page && (self.web.magnification() - 1.0).abs() > 1e-6 {
-					self.web.setMagnification(1.0);
-				}
-			}
 		}
 	}
 }

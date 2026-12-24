@@ -198,7 +198,7 @@ fn magnify(app: &mut Tern, phase: ScrollPhase, ev_scale: f32) {
 /// stays. A floating block
 /// that is not expanded resizes under the pinch instead (`pip`).
 pub fn magnify_page(app: &mut Tern, id: u64, ev: &mut Event) {
-	if app.session.settings.browser_pinch_to_page {
+	if super::browser::pinch_to_page_active(app) {
 		app.zoom.page = None;
 		return;
 	}
