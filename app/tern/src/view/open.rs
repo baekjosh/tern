@@ -102,6 +102,20 @@ fn answer(app: &mut Tern, host: HostId, Incoming { request, mut reply }: Incomin
 			return;
 		},
 	};
+	// A preview leaves the focus where it is, and another machine's token
+	// means nothing to this one's compositor. With no block shown, a route
+	// took the files: whether a URL it chose opened in this window or in the
+	// browser is not known here, so the window stays where it is.
+	if let Some(token) = request.activation_token
+		&& request.place != Place::Preview
+		&& !watches.is_empty()
+		&& hosts::on_this_machine(host)
+	{
+		// A hidden quick terminal shows by its own means, keyboard included.
+		#[cfg(target_os = "linux")]
+		super::quick::reveal(app);
+		app.system.activate_app_with_token(token);
+	}
 	let blocks = watches.iter().map(|w| w.block).collect();
 	if !reply.send(&Reply::Opened { blocks }) || !request.wait {
 		return;
@@ -386,7 +400,7 @@ mod tests {
 
 	use super::*;
 	use crate::{
-		daemon::open::{self as cli, Listener, Opened, Target},
+		daemon::open::{self as cli, Database, Listener, Opened, Target},
 		session::Session,
 		settings::Settings,
 	};
@@ -422,20 +436,38 @@ mod tests {
 		(app, routed, plain, [files, plugin])
 	}
 
-	/// `tern open` of `targets` through the window's own socket for `host`, as
-	/// the command runs it, the window answering; what the command gets.
-	fn tern_open_request(
-		app: &mut Tern,
-		host: HostId,
-		targets: Vec<Target>,
-		place: Place,
-		pane: Option<u64>,
-		wait: bool,
-	) -> io::Result<Opened> {
+	/// `tern open` of `paths` through the window's own socket, as the
+	/// command runs it, the window answering; what the command gets.
+	fn tern_open(app: &mut Tern, paths: &[&PathBuf], wait: bool) -> io::Result<Opened> {
+		send(app, request(paths, wait))
+	}
+
+	/// The request `tern open` makes for `paths`, without a token.
+	fn request(paths: &[&PathBuf], wait: bool) -> Request {
+		Request {
+			files: paths
+				.iter()
+				.map(|p| Target { path: p.to_string_lossy().into_owned(), line: None, col: None })
+				.collect(),
+			place: Place::Default,
+			pane: None,
+			wait,
+			database: None,
+			crash: None,
+			transfer: None,
+			activation_token: None,
+		}
+	}
+
+	/// Sends `request` through the window's own socket, the window answering.
+	fn send(app: &mut Tern, request: Request) -> io::Result<Opened> {
+		send_for_host(app, hosts::LOCAL, request)
+	}
+
+	/// Sends `request` through the window's own socket for `host`, the window answering.
+	fn send_for_host(app: &mut Tern, host: HostId, request: Request) -> io::Result<Opened> {
 		let listener = Listener::start(stencil_thread::Wake::Noop).expect("listener");
 		let socket = listener.socket().to_path_buf();
-		let request =
-			Request { files: targets, place, pane, wait, database: None, crash: None, transfer: None };
 		let command = stencil_thread::Builder::new("test-tern-open", stencil_thread::Qos::User)
 			.spawn(move || cli::in_window(&socket, &request))
 			.expect("spawn");
@@ -454,14 +486,27 @@ mod tests {
 		command.join().expect("the command")
 	}
 
-	/// `tern open` of `paths` through the window's own socket, as the
-	/// command runs it, the window answering; what the command gets.
-	fn tern_open(app: &mut Tern, paths: &[&PathBuf], wait: bool) -> io::Result<Opened> {
-		let targets = paths
-			.iter()
-			.map(|p| Target { path: p.to_string_lossy().into_owned(), line: None, col: None })
-			.collect();
-		tern_open_request(app, hosts::LOCAL, targets, Place::Default, None, wait)
+	/// `tern open` of `targets` through the window's own socket for `host`, as
+	/// the command runs it, the window answering; what the command gets.
+	fn tern_open_request(
+		app: &mut Tern,
+		host: HostId,
+		targets: Vec<Target>,
+		place: Place,
+		pane: Option<u64>,
+		wait: bool,
+	) -> io::Result<Opened> {
+		let request = Request {
+			files: targets,
+			place,
+			pane,
+			wait,
+			database: None,
+			crash: None,
+			transfer: None,
+			activation_token: None,
+		};
+		send_for_host(app, host, request)
 	}
 
 	/// `tern open` of a single URL on `host` with `place`.
@@ -671,5 +716,47 @@ mod tests {
 			.expect("unhandled URL opens browser block");
 		assert_eq!(normal.blocks.len(), 1);
 		assert_eq!(browser_blocks_on(&app, hosts::LOCAL), normal.blocks);
+	}
+
+	/// Which activations the window asked the system for, each by whether it
+	/// carried a launcher's token.
+	fn activations(app: &Tern) -> Vec<bool> {
+		app.system.json()["log"]
+			.as_array()
+			.expect("a log")
+			.iter()
+			.filter(|entry| entry["op"] == "activate-app")
+			.map(|entry| entry["token"] == true)
+			.collect()
+	}
+
+	/// The window raises itself only for an open that carries a token and
+	/// showed a file: never without one, for a preview, or when nothing
+	/// opened, and a failed open leaves no token for a later one.
+	#[test]
+	fn only_an_open_with_a_token_that_shows_a_file_raises_the_window() {
+		let (mut app, _routed, plain, [files, _plugin]) = window();
+		let with_token = |request: Request| Request {
+			activation_token: Some(String::from("launcher-token")),
+			..request
+		};
+
+		let broken = Database {
+			path: files
+				.path()
+				.join("missing.sqbpro")
+				.to_string_lossy()
+				.into_owned(),
+			..Database::default()
+		};
+		let failed = Request { database: Some(broken), ..request(&[], false) };
+		send(&mut app, with_token(failed)).expect_err("nothing to open");
+		tern_open(&mut app, &[&plain], false).expect("opens");
+		let preview = Request { place: Place::Preview, ..request(&[&plain], false) };
+		send(&mut app, with_token(preview)).expect("previews");
+		assert_eq!(activations(&app), Vec::<bool>::new());
+
+		send(&mut app, with_token(request(&[&plain], false))).expect("opens");
+		assert_eq!(activations(&app), [true]);
 	}
 }
