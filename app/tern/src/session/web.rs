@@ -51,11 +51,14 @@ pub fn has_http_scheme(word: &str) -> bool {
 /// When `raw` is not a valid `http://` or `https://` URL.
 pub fn normalize_http_url(raw: &str) -> Result<String, String> {
 	if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-		return Err(format!("invalid URL: {raw}"));
+		return Err(String::from("invalid URL: must not contain whitespace or control characters"));
 	}
-	let parsed = url::Url::parse(raw).map_err(|error| format!("invalid URL `{raw}`: {error}"))?;
-	if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-		return Err(format!("invalid URL: {raw}"));
+	let parsed = url::Url::parse(raw).map_err(|error| format!("invalid URL: {error}"))?;
+	if !matches!(parsed.scheme(), "http" | "https") {
+		return Err(String::from("invalid URL: only http:// and https:// are supported"));
+	}
+	if parsed.host_str().is_none() {
+		return Err(String::from("invalid URL: missing host"));
 	}
 	Ok(parsed.into())
 }

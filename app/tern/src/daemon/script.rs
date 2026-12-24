@@ -593,6 +593,11 @@ impl Script {
 		Ok(script)
 	}
 
+	/// Protocol level of the connected daemon.
+	pub fn level(&self) -> u32 {
+		self.client.level()
+	}
+
 	/// Whether this script's window holds pane `pane` (the daemon lists
 	/// only the panes of the key it connected with).
 	fn runs(&self, pane: u64) -> bool {
@@ -1758,6 +1763,9 @@ impl Script {
 		if place == open::Place::Preview && files.len() > 1 {
 			return Err(invalid("a preview shows one file"));
 		}
+		if place == open::Place::Preview && files.iter().any(|t| t.url().is_some()) {
+			return Err(invalid("--preview only supports files, not URLs"));
+		}
 		let settings = crate::settings::Settings::load();
 		self.commit(&[], |s| s.place_files(files, place, near, &settings))
 	}
@@ -1786,10 +1794,8 @@ impl Script {
 			if let Some(raw_url) = target.url() {
 				let url = open::normalize_http_url(raw_url)
 					.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-				let (id, reused) = self.place_browser(url, place, anchor, last, settings);
-				if !reused {
-					last = Some(id);
-				}
+				let (id, _reused) = self.place_browser(url, place, anchor, last, settings);
+				last = Some(id);
 				blocks.push(id);
 				continue;
 			}
@@ -2171,7 +2177,7 @@ impl Script {
 			.map_or_default(|s| s.key.clone());
 		let profile =
 			crate::session::webdata::local_profile(&settings.browser_data, &cwd, &space_key);
-		let reuse = matches!(place, open::Place::Default | open::Place::Preview)
+		let reuse = (place == open::Place::Default)
 			.then(|| self.structure.showing_browser(&url, &profile))
 			.flatten();
 		if let Some(id) = reuse {
@@ -2295,12 +2301,15 @@ impl Script {
 			self.reload()?;
 			let structure = &self.structure;
 			watches.retain_mut(|w| {
+				if w.path.to_str().is_some_and(open::has_http_scheme) {
+					return structure
+						.panes
+						.iter()
+						.any(|p| p.id == w.block && p.browser.is_some());
+				}
 				let pane = structure
 					.tab_of(w.block)
 					.and_then(|_| structure.panes.iter().find(|p| p.id == w.block));
-				if w.path.to_str().is_some_and(open::has_http_scheme) {
-					return pane.is_some_and(|p| p.browser.is_some());
-				}
 				let file = pane
 					.and_then(|p| p.file.as_ref())
 					.filter(|f| w.shows(Path::new(&f.path)));

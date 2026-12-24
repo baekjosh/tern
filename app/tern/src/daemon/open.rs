@@ -216,6 +216,13 @@ pub struct Request {
 	pub activation_token: Option<String>,
 }
 
+impl Request {
+	/// Whether any target in this request is an `http(s)` URL.
+	pub fn has_urls(&self) -> bool {
+		self.files.iter().any(|t| t.url().is_some())
+	}
+}
+
 /// What `tern download` or `tern upload` asks the window showing its pane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -714,6 +721,9 @@ fn relay(
 	script: &Script,
 	request: &Request,
 ) -> io::Result<Option<impl FnMut() -> io::Result<Option<Reply>> + use<>>> {
+	if request.has_urls() && script.level() < super::wire::OPEN_URL_LEVEL {
+		return Ok(None);
+	}
 	let json = serde_json::to_string(request).map_err(io::Error::other)?;
 	let call = script.relay_open(json);
 	let Some(first) = call.recv() else {
@@ -1149,6 +1159,14 @@ mod tests {
 		] {
 			assert!(Target::parse(bad, &dir).is_err(), "{bad:?} should be rejected");
 		}
+
+		// Rejected URLs must never echo credentials, query tokens, or raw
+		// control characters back into error messages.
+		let err = Target::parse("https://user:s3cr3t@example.com/?token=xyz\n", &dir)
+			.expect_err("control char URL rejected");
+		assert!(!err.contains("s3cr3t"), "must not echo credentials: {err}");
+		assert!(!err.contains("xyz"), "must not echo query tokens: {err}");
+		assert!(!err.contains('\n'), "must not echo raw control chars: {err}");
 	}
 
 	#[test]

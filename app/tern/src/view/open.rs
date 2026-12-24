@@ -198,6 +198,9 @@ fn open(app: &mut Tern, request: &Request, host: HostId) -> Result<Vec<Watch>, S
 	if request.place == Place::Preview && request.files.len() > 1 {
 		return Err(tr!("stage.open.a_preview_shows_one_file").into_owned());
 	}
+	if request.place == Place::Preview && request.has_urls() {
+		return Err(String::from("--preview only supports files, not URLs"));
+	}
 	let near = request.pane.filter(|&p| app.session.pane(p).is_some());
 	// A preview keeps the focus where the user has it: the asking pane is
 	// focused only to place the block beside it, in its own tab and session.
@@ -268,7 +271,7 @@ fn open_url_target(
 	index: usize,
 ) -> Result<Option<Watch>, String> {
 	let url = crate::session::normalize_http_url(raw_url)?;
-	let reuse = matches!(place, Place::Default | Place::Preview);
+	let reuse = place == Place::Default;
 	let profile = app.session.page_profile_for(host, near);
 	let existing = reuse
 		.then(|| {
@@ -277,7 +280,6 @@ fn open_url_target(
 		})
 		.flatten();
 	let how = match (place, index) {
-		(Place::Preview, _) => Where::Preview,
 		(Place::Default, _) if existing.is_some() => Where::Default,
 		(Place::Tab, 0) => Where::Tab,
 		(Place::Down, 0) => Where::Below,
@@ -303,7 +305,7 @@ fn open_url_target(
 				.and_then(|p| app.session.pane(p))
 				.map(|p| p.dir.path.clone());
 			let Some(id) = app.session.routed_plugin_block(host, &kind, args, dir, how) else {
-				return Err(format!("cannot open {url}"));
+				return Err(String::from("cannot open URL in a plugin block"));
 			};
 			app.render();
 			return Ok(Some(Watch::new(id, &url)));
@@ -314,7 +316,7 @@ fn open_url_target(
 				let Some(id) =
 					super::browser::open_for_host(app, host, &target_url, near, beside, how, reuse)
 				else {
-					return Err(format!("cannot open {target_url}"));
+					return Err(String::from("cannot open URL in a browser block"));
 				};
 				return Ok(Some(Watch::new(id, &target_url)));
 			}
@@ -344,7 +346,7 @@ fn open_url_target(
 		},
 	}
 	let Some(id) = super::browser::open_for_host(app, host, &url, near, beside, how, reuse) else {
-		return Err(format!("cannot open {url}"));
+		return Err(String::from("cannot open URL in a browser block"));
 	};
 	Ok(Some(Watch::new(id, &url)))
 }
@@ -464,7 +466,8 @@ mod tests {
 		send_for_host(app, hosts::LOCAL, request)
 	}
 
-	/// Sends `request` through the window's own socket for `host`, the window answering.
+	/// Sends `request` through the window's own socket for `host`, the window
+	/// answering.
 	fn send_for_host(app: &mut Tern, host: HostId, request: Request) -> io::Result<Opened> {
 		let listener = Listener::start(stencil_thread::Wake::Noop).expect("listener");
 		let socket = listener.socket().to_path_buf();
@@ -758,5 +761,59 @@ mod tests {
 
 		send(&mut app, with_token(request(&[&plain], false))).expect("opens");
 		assert_eq!(activations(&app), [true]);
+	}
+
+	#[test]
+	fn preview_rejects_url_targets_and_session_profile_follows_host_last_active_space() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let mut settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		settings.browser_data = crate::settings::BrowserData::Session;
+		let mut app = Tern::new(Session::new(settings, dir.path().to_path_buf(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+
+		// --preview rejects URL targets.
+		let err = tern_open_url(&mut app, hosts::LOCAL, "https://example.com", Place::Preview)
+			.expect_err("preview must reject URL");
+		assert!(err.to_string().contains("--preview"), "unexpected error: {err}");
+
+		// On a background host with two sessions, page_profile_for must match
+		// the host's last active session (which open_browser_on switches to),
+		// not the host's first session.
+		let remote = app.session.add_host("remote-box").expect("remote host");
+		let first_space = app
+			.session
+			.new_space_on(remote, Some(String::from("first")));
+		let second_space = app
+			.session
+			.new_space_on(remote, Some(String::from("second")));
+		assert_ne!(first_space, second_space);
+		let second_key = app
+			.session
+			.space_of(second_space)
+			.expect("second space")
+			.key
+			.clone();
+		// Leave remote while second_space is its active space, switching back to
+		// LOCAL.
+		app.session.switch_host(hosts::LOCAL);
+		assert_eq!(app.session.current_host(), hosts::LOCAL);
+
+		let opened = tern_open_url(&mut app, remote, "https://session.example", Place::Default)
+			.expect("remote URL opens");
+		let id = opened.blocks[0];
+		assert_eq!(app.session.pane_space(id), Some(second_space));
+		let profile = app
+			.session
+			.pane(id)
+			.and_then(Pane::page)
+			.expect("browser page")
+			.profile
+			.clone();
+		assert_eq!(
+			profile,
+			crate::session::webdata::Store::Session(second_key).profile(),
+			"opened browser profile must belong to the destination session"
+		);
 	}
 }

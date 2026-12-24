@@ -989,6 +989,9 @@ fn run(name: &str, args: &Args) -> Result<ExitCode, Fail> {
 			if files.is_empty() {
 				return Err(Fail::Usage(stencil_i18n::tr!("daemon.cli.open_takes_file").into_owned()));
 			}
+			if place == Place::Preview && files.iter().any(|t| t.url().is_some()) {
+				return Err(Fail::Usage(String::from("--preview only supports files, not URLs")));
+			}
 			args.check_window()?;
 			let opened = open::open(&files, place, args.has("--wait"), args.value("--window"))?;
 			if json {
