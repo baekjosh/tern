@@ -86,10 +86,15 @@ impl Screen {
 	}
 
 	/// Replaces the URL schemes detected in plain-text terminal output
-	/// (`url_prefixes`, a config reload).
-	pub fn set_url_prefixes(&mut self, prefixes: &[String]) {
+	/// (`url_prefixes`, a config reload). Returns whether the prefix list
+	/// changed (which bumps [`Screen::version`] to invalidate link caches).
+	pub fn set_url_prefixes(&mut self, prefixes: &[String]) -> bool {
 		if self.config.url_prefixes != prefixes {
 			self.config.url_prefixes = prefixes.to_vec();
+			self.touch();
+			true
+		} else {
+			false
 		}
 	}
 

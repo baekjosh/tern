@@ -154,21 +154,28 @@ pub const MAX_EXTRA_URL_SCHEMES: usize = 64;
 /// opened terminal URL prefixes.
 const BLOCKED_URL_SCHEMES: [&str; 5] = ["about", "blob", "data", "javascript", "vbscript"];
 
+/// Returns the blocked scriptable/pseudo scheme name (such as `"javascript"`
+/// or `"data"`) if `url` uses one, matched ASCII case-insensitively.
+#[must_use]
+pub fn blocked_url_scheme(url: &str) -> Option<&'static str> {
+	let (scheme, _) = url.trim().split_once(':')?;
+	BLOCKED_URL_SCHEMES
+		.iter()
+		.copied()
+		.find(|blocked| scheme.eq_ignore_ascii_case(blocked))
+}
+
 /// Whether `url` uses a blocked scriptable/pseudo scheme (such as
 /// `javascript:` or `data:`), matched ASCII case-insensitively.
 #[must_use]
 pub fn is_blocked_url_scheme(url: &str) -> bool {
-	let Some((scheme, _)) = url.trim().split_once(':') else {
-		return false;
-	};
-	BLOCKED_URL_SCHEMES
-		.iter()
-		.any(|blocked| scheme.eq_ignore_ascii_case(blocked))
+	blocked_url_scheme(url).is_some()
 }
 
 /// Normalizes a user-configured URL scheme name (e.g. `"Obsidian://"` →
-/// `"obsidian"`), enforcing RFC 3986 scheme syntax, [`MAX_URL_SCHEME_LEN`],
-/// and rejecting [`BLOCKED_URL_SCHEMES`].
+/// `"obsidian"`), enforcing RFC 3986 scheme syntax (at least 2 characters so
+/// single-letter Windows drive prefixes like `C:` stay unambiguous),
+/// [`MAX_URL_SCHEME_LEN`], and rejecting [`BLOCKED_URL_SCHEMES`].
 #[must_use]
 pub fn normalize_url_scheme(raw: &str) -> Option<String> {
 	let trimmed = raw.trim();
@@ -176,7 +183,7 @@ pub fn normalize_url_scheme(raw: &str) -> Option<String> {
 		.strip_suffix("://")
 		.or_else(|| trimmed.strip_suffix(':'))
 		.unwrap_or(trimmed);
-	if scheme.is_empty() || scheme.len() > MAX_URL_SCHEME_LEN {
+	if scheme.len() < 2 || scheme.len() > MAX_URL_SCHEME_LEN {
 		return None;
 	}
 	let bytes = scheme.as_bytes();
@@ -290,11 +297,13 @@ mod tests {
 		assert_eq!(normalize_url_scheme("  Obsidian:// ").as_deref(), Some("obsidian"));
 		assert_eq!(normalize_url_scheme("Linear:").as_deref(), Some("linear"));
 		assert_eq!(normalize_url_scheme("my-app+v2.1").as_deref(), Some("my-app+v2.1"));
-		assert_eq!(normalize_url_scheme("x").as_deref(), Some("x"));
 
 		for bad in [
 			"",
 			"   ",
+			"x",
+			"c:",
+			"C://",
 			"://",
 			"1abc",
 			"-abc",
@@ -348,14 +357,15 @@ mod tests {
 
 	#[test]
 	fn blocked_url_scheme_matches_case_insensitively() {
-		for blocked in [
-			"javascript:alert(1)",
-			"  JAVASCRIPT://alert(1)",
-			"data:text/html,<h1>hi</h1>",
-			"VbScript:msgbox(1)",
-			"blob:https://example.com/123",
-			"about:blank",
+		for (blocked, expected) in [
+			("javascript:alert(1)", "javascript"),
+			("  JAVASCRIPT://alert(1)", "javascript"),
+			("data:text/html,<h1>hi</h1>", "data"),
+			("VbScript:msgbox(1)", "vbscript"),
+			("blob:https://example.com/123", "blob"),
+			("about:blank", "about"),
 		] {
+			assert_eq!(blocked_url_scheme(blocked), Some(expected), "must block {blocked:?}");
 			assert!(is_blocked_url_scheme(blocked), "must block {blocked:?}");
 		}
 		for allowed in [

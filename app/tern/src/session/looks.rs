@@ -144,6 +144,12 @@ impl Session {
 		}
 	}
 
+	/// The active URL scheme prefixes configured for terminal link detection.
+	#[must_use]
+	pub fn url_prefixes(&self) -> &[String] {
+		&self.url_prefixes
+	}
+
 	/// Applies a changed [`Settings::extra_url_schemes`]: every screen here
 	/// (running panes, ended panes and tmux mirrors) detects the updated URL
 	/// schemes from now on.

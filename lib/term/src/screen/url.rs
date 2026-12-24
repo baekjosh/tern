@@ -215,8 +215,13 @@ impl Screen {
 			return None;
 		}
 		if let Some((scheme, rest)) = text.split_once("://") {
-			return (!rest.is_empty() && self.config.url_prefixes.iter().any(|p| p == scheme))
-				.then(|| text.to_owned());
+			return (!rest.is_empty()
+				&& self
+					.config
+					.url_prefixes
+					.iter()
+					.any(|p| p.eq_ignore_ascii_case(scheme)))
+			.then(|| text.to_owned());
 		}
 		is_bare_url(text).then(|| format!("{BARE_SCHEME}{text}"))
 	}
@@ -435,7 +440,7 @@ impl Screen {
 	/// The column a URL containing `x` starts at, or `cols` when `x` is not in
 	/// one.
 	fn url_start_at(&self, row: &Row<'_>, x: usize) -> usize {
-		if x >= row.cols || row.cols <= MIN_URL_LEN + 3 {
+		if x >= row.cols || row.cols <= 4 {
 			return row.cols;
 		}
 		let max_prefix_len = self
@@ -448,20 +453,24 @@ impl Screen {
 		// First a "://" just after the cursor, then one anywhere before it.
 		let ahead = self.find_colon_slash_ahead(row, x, max_prefix_len);
 		if ahead != 0
-			&& self.has_url_beyond_colon_slash(row, ahead)
-			&& let Some(start) = self.url_prefix_at(row, ahead)
+			&& let Some((start, builtin)) = self.url_prefix_at(row, ahead)
 			&& start <= x
+			&& self.has_url_beyond_colon_slash(row, ahead, builtin)
 		{
 			return start;
 		}
 		let colon = self.find_colon_slash(row, x, 0);
-		if colon == 0
-			|| row.cols < colon + MIN_URL_LEN + 3
-			|| !self.has_url_beyond_colon_slash(row, colon)
-		{
+		if colon == 0 {
 			return row.cols;
 		}
-		self.url_prefix_at(row, colon).unwrap_or(row.cols)
+		let Some((start, builtin)) = self.url_prefix_at(row, colon) else {
+			return row.cols;
+		};
+		let min_after = if builtin { MIN_URL_LEN } else { 1 };
+		if row.cols < colon + min_after + 3 || !self.has_url_beyond_colon_slash(row, colon, builtin) {
+			return row.cols;
+		}
+		start
 	}
 
 	/// The column of the `:` of the `://` at or shortly after `x` (when `x` is
@@ -526,13 +535,16 @@ impl Screen {
 	}
 
 	/// Whether enough URL follows the `:` at `pos` for the `://` to be one.
-	fn has_url_beyond_colon_slash(&self, row: &Row<'_>, pos: usize) -> bool {
+	/// Built-in schemes require [`MIN_URL_LEN`] URL characters after `://`;
+	/// custom schemes require at least one (matching [`Self::url_of`]).
+	fn has_url_beyond_colon_slash(&self, row: &Row<'_>, pos: usize, builtin: bool) -> bool {
+		let min_after = if builtin { MIN_URL_LEN } else { 1 };
 		let mut pos = pos;
 		let mut slashes = 0;
 		let mut count = 0;
 		loop {
 			pos = row.next(pos);
-			if pos >= row.cols || count >= MIN_URL_LEN + 2 {
+			if pos >= row.cols || count >= min_after + 2 {
 				return true;
 			}
 			count += 1;
@@ -550,10 +562,11 @@ impl Screen {
 		}
 	}
 
-	/// The column the longest configured URL scheme starts at, ending just
-	/// before `at` and bounded on the left by a non-scheme character.
-	fn url_prefix_at(&self, row: &Row<'_>, at: usize) -> Option<usize> {
-		let mut best: Option<usize> = None;
+	/// The column the longest configured URL scheme starts at (and whether it
+	/// is a built-in scheme), ending just before `at` and bounded on the left
+	/// by a non-scheme character, matched ASCII case-insensitively.
+	fn url_prefix_at(&self, row: &Row<'_>, at: usize) -> Option<(usize, bool)> {
+		let mut best: Option<(usize, bool)> = None;
 		for prefix in &self.config.url_prefixes {
 			let chars: Vec<char> = prefix.chars().collect();
 			if at < chars.len() {
@@ -563,7 +576,7 @@ impl Screen {
 			let mut matched = true;
 			for &expected in chars.iter().rev() {
 				start = row.prev(start);
-				if start >= row.cols || row.ch(start) != expected {
+				if start >= row.cols || !row.ch(start).eq_ignore_ascii_case(&expected) {
 					matched = false;
 					break;
 				}
@@ -575,7 +588,13 @@ impl Screen {
 						continue;
 					}
 				}
-				best = Some(best.map_or(start, |prev| prev.min(start)));
+				let builtin = crate::config::URL_PREFIXES.contains(&prefix.as_str());
+				best = Some(match best {
+					Some((prev_start, prev_builtin)) if prev_start <= start => {
+						(prev_start, prev_builtin)
+					},
+					_ => (start, builtin),
+				});
 			}
 		}
 		best
@@ -1045,9 +1064,19 @@ mod tests {
 		assert_eq!(screen.url_at(1, 20), None);
 		assert_eq!(screen.url_at(1, 39).map(|u| u.url).as_deref(), Some("http://ab.co"));
 
+		let version_before = screen.version();
 		let prefixes =
 			merge_url_prefixes(["obsidian", "linear", "my-git", "my-very-long-custom-scheme"]);
 		screen.set_url_prefixes(&prefixes);
+		let version_after_add = screen.version();
+		assert_ne!(
+			version_after_add, version_before,
+			"changing url_prefixes must bump Screen::version to invalidate link caches"
+		);
+		// A no-op reload leaves Screen::version unchanged.
+		screen.set_url_prefixes(&prefixes);
+		assert_eq!(screen.version(), version_after_add);
+
 		assert_eq!(
 			screen.url_at(0, 0).map(|u| u.url).as_deref(),
 			Some("obsidian://open?vault=notes")
@@ -1059,8 +1088,43 @@ mod tests {
 		// scheme increases max_prefix_len past the trailing space.
 		assert_eq!(screen.url_at(1, 39).map(|u| u.url).as_deref(), Some("http://ab.co"));
 
-		// Reverting to defaults turns custom schemes off again.
+		// Reverting to defaults turns custom schemes off again and bumps version.
 		screen.set_url_prefixes(&merge_url_prefixes(std::iter::empty::<&str>()));
+		assert_ne!(screen.version(), version_after_add);
 		assert_eq!(screen.url_at(0, 0), None);
+	}
+
+	#[test]
+	fn custom_schemes_match_case_insensitively_and_support_short_targets() {
+		use crate::config::merge_url_prefixes;
+
+		let mut screen = Screen::new(80, 4);
+		screen.set_url_prefixes(&merge_url_prefixes(["obsidian", "linear"]));
+		screen.feed(b"Obsidian://open?vault=notes linear://abc end\r\nlinear://   \r\n");
+
+		// Mixed-case configured scheme is detected on click and selection,
+		// preserving the original URL casing.
+		assert_eq!(
+			screen.url_at(0, 0).map(|u| u.url).as_deref(),
+			Some("Obsidian://open?vault=notes")
+		);
+		assert_eq!(
+			screen.url_at(0, 15).map(|u| u.url).as_deref(),
+			Some("Obsidian://open?vault=notes")
+		);
+		assert_eq!(
+			screen.url_of("Obsidian://open?vault=notes").as_deref(),
+			Some("Obsidian://open?vault=notes")
+		);
+
+		// Short custom target followed by whitespace is both clickable and
+		// selectable.
+		assert_eq!(screen.url_at(0, 28).map(|u| u.url).as_deref(), Some("linear://abc"));
+		assert_eq!(screen.url_at(0, 38).map(|u| u.url).as_deref(), Some("linear://abc"));
+		assert_eq!(screen.url_of("linear://abc").as_deref(), Some("linear://abc"));
+
+		// Empty target after `://` is rejected.
+		assert_eq!(screen.url_at(1, 0), None);
+		assert_eq!(screen.url_of("linear://"), None);
 	}
 }

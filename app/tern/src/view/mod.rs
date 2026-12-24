@@ -1775,8 +1775,8 @@ fn grid_typed(app: &mut Tern, id: u64) {
 /// ([`routed_link`]), and their `tern.route.open` handlers see the
 /// files.
 pub(super) fn open_url(app: &mut Tern, id: u64, url: &str, mods: stencil_ui::Modifiers) {
-	if stencil_term::is_blocked_url_scheme(url) {
-		tracing::warn!(url, "refused to open link with blocked scheme");
+	if let Some(scheme) = stencil_term::blocked_url_scheme(url) {
+		tracing::warn!(scheme, "refused to open link with blocked scheme");
 		return;
 	}
 	// A link in a tmux pane mirror's overlay opens from its host pane.
@@ -1849,6 +1849,10 @@ fn grid_hold(doc: &mut Document, root: NodeId, x: f32, y: f32) -> bool {
 /// (opened in a file block on the pane's host), or nothing more. False when
 /// no handler decided, so the caller's own handling runs.
 pub(crate) fn routed_link(app: &mut Tern, id: u64, url: &str, mods: stencil_ui::Modifiers) -> bool {
+	if let Some(scheme) = stencil_term::blocked_url_scheme(url) {
+		tracing::warn!(scheme, "refused to route link with blocked scheme");
+		return true;
+	}
 	use crate::plugins::{Decision, LinkRequest, Mods};
 	let link = LinkRequest {
 		url:  url.to_owned(),
@@ -1900,8 +1904,8 @@ pub(crate) fn follow_link(
 	mods: stencil_ui::Modifiers,
 	routes: bool,
 ) {
-	if stencil_term::is_blocked_url_scheme(url) {
-		tracing::warn!(url, "refused to open link with blocked scheme");
+	if let Some(scheme) = stencil_term::blocked_url_scheme(url) {
+		tracing::warn!(scheme, "refused to open link with blocked scheme");
 		return;
 	}
 	if url.starts_with('#') {

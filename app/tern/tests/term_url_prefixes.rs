@@ -67,11 +67,11 @@ fn custom_url_schemes_propagate_live_route_through_plugins_and_block_unsafe_sche
 local tern = require("tern")
 
 tern.route.link(function(link, cx)
-	if string.sub(link.url, 1, 11) == "obsidian://" then
+	if string.sub(string.lower(link.url), 1, 11) == "obsidian://" then
 		cx:toast("info", "Claimed custom link", link.url)
 		return { handled = true }
 	end
-	if string.sub(link.url, 1, 11) == "javascript:" or string.sub(link.url, 1, 5) == "data:" then
+	if string.sub(string.lower(link.url), 1, 11) == "javascript:" or string.sub(string.lower(link.url), 1, 5) == "data:" then
 		cx:toast("error", "LEAKED_BLOCKED_SCHEME", link.url)
 		return { handled = true }
 	end
@@ -94,16 +94,17 @@ end)
 		&output_path,
 		concat!(
 			"\\e[2J\\e[H",
-			"obsidian://open?vault=notes\n",
-			"linear://issue/ENG-1\n",
+			"Obsidian://open?vault=notes\n",
+			"linear://abc \n",
 			"javascript://alert(1)\n",
 			"\\e]8;;javascript:alert(1)\\ajs-link\\e]8;;\\a\n",
+			"\\e]8;;linear://osc8-ok\\aok-link\\e]8;;\\a\n",
 		),
 	)
 	.expect("write output");
 	let feed_cmd = format!("feed {:?}", output_path.to_str().expect("UTF-8 output path"));
 
-	for line in [load_cmd.as_str(), feed_cmd.as_str(), r#"expect "js-link""#, "wait 100"] {
+	for line in [load_cmd.as_str(), feed_cmd.as_str(), r#"expect "ok-link""#, "wait 100"] {
 		run(&mut session, line);
 	}
 
@@ -140,8 +141,8 @@ end)
 	}
 	assert_eq!(session.app().session.settings.extra_url_schemes, ["obsidian", "linear"]);
 
-	// Active pane screen immediately detects custom schemes and rejects blocked
-	// ones.
+	// Active pane screen immediately detects custom schemes (mixed-case and
+	// short targets included) and rejects blocked ones.
 	{
 		let pane_state = session.app().session.pane(pane).expect("focused pane");
 		let screen = pane_state
@@ -152,14 +153,30 @@ end)
 			.screen();
 		assert_eq!(
 			screen.url_at(0, 2).map(|u| u.url).as_deref(),
-			Some("obsidian://open?vault=notes")
+			Some("Obsidian://open?vault=notes")
 		);
-		assert_eq!(screen.url_at(1, 2).map(|u| u.url).as_deref(), Some("linear://issue/ENG-1"));
+		assert_eq!(screen.url_at(1, 2).map(|u| u.url).as_deref(), Some("linear://abc"));
 		assert_eq!(screen.url_at(2, 2), None, "javascript must never be detected");
+		assert_eq!(
+			screen.url_at(3, 2),
+			Some(stencil_term::CellUrl {
+				url:       String::from("javascript:alert(1)"),
+				hyperlink: true,
+			}),
+			"OSC 8 blocked fixture cell must actually carry the javascript: hyperlink"
+		);
+		assert_eq!(
+			screen.url_at(4, 2),
+			Some(stencil_term::CellUrl {
+				url:       String::from("linear://osc8-ok"),
+				hyperlink: true,
+			}),
+			"OSC 8 positive-control fixture cell must carry the allowed hyperlink"
+		);
 	}
 
-	// Clicking `obsidian://open?vault=notes` routes through `tern.route.link`
-	// (claimed).
+	// Clicking `Obsidian://open?vault=notes` routes through `tern.route.link`
+	// (claimed) while preserving the original URL casing.
 	let (ox, oy) = cell_center(&mut session, pane, 0, 2);
 	run(&mut session, &format!("click {ox} {oy}"));
 	run(&mut session, "wait 100");
@@ -171,16 +188,16 @@ end)
 	assert!(
 		toasts
 			.iter()
-			.any(|t| t.contains("Claimed custom link") && t.contains("obsidian://open?vault=notes")),
-		"plugin route.link did not claim obsidian:// link: {toasts:?}"
+			.any(|t| t.contains("Claimed custom link") && t.contains("Obsidian://open?vault=notes")),
+		"plugin route.link did not claim Obsidian:// link: {toasts:?}"
 	);
 
-	// Clicking `linear://issue/ENG-1` is unclaimed by the plugin and reaches OS
+	// Clicking short `linear://abc` is unclaimed by the plugin and reaches OS
 	// open.
 	let (lx, ly) = cell_center(&mut session, pane, 1, 2);
 	run(&mut session, &format!("click {lx} {ly}"));
 	run(&mut session, "wait 100");
-	assert_eq!(opened_system_urls(&mut session), ["linear://issue/ENG-1"]);
+	assert_eq!(opened_system_urls(&mut session), ["linear://abc"]);
 
 	// Clicking an OSC 8 `javascript:` hyperlink is blocked before both plugin
 	// routing and OS open.
@@ -189,12 +206,75 @@ end)
 	run(&mut session, "wait 100");
 	assert_eq!(
 		opened_system_urls(&mut session),
-		["linear://issue/ENG-1"],
+		["linear://abc"],
 		"blocked javascript: hyperlink must not reach the OS handler"
 	);
 	let toasts = toast_texts(&mut session);
 	assert!(
 		!toasts.iter().any(|t| t.contains("LEAKED_BLOCKED_SCHEME")),
 		"blocked javascript: hyperlink must not reach tern.route.link: {toasts:?}"
+	);
+
+	// Positive control: clicking an allowed OSC 8 hyperlink dispatches normally.
+	let (kx, ky) = cell_center(&mut session, pane, 4, 2);
+	run(&mut session, &format!("click {kx} {ky}"));
+	run(&mut session, "wait 100");
+	assert_eq!(opened_system_urls(&mut session), ["linear://abc", "linear://osc8-ok"]);
+}
+
+#[test]
+fn phone_link_marks_invalidate_on_unchanged_screen_when_extra_schemes_reload() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	let args = vec![String::from("--dir"), dir.path().to_string_lossy().into_owned()];
+	let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
+	let viewport = Viewport { width: 390.0, height: 844.0, scale: 2.0 };
+	session
+		.open("term-url-prefixes-phone", dir.path().join("shots"), viewport, false, "")
+		.expect("tern boots on phone viewport");
+
+	let output_path = dir.path().join("phone-links.txt");
+	std::fs::write(&output_path, "\\e[2J\\e[Hobsidian://open?vault=notes\n").expect("write output");
+	let feed_cmd = format!("feed {:?}", output_path.to_str().expect("UTF-8 output path"));
+	for line in ["phone", "ready", feed_cmd.as_str(), r#"expect "obsidian://open""#, "wait 100"] {
+		run(&mut session, line);
+	}
+
+	let url_marks = |session: &mut Session<Tern>| -> usize {
+		session
+			.app()
+			.ui
+			.query_all(".tn-marks > span.url")
+			.expect("url mark selector")
+			.len()
+	};
+
+	assert_eq!(url_marks(&mut session), 0, "no phone URL mark before configuring scheme");
+
+	// Add `obsidian` without writing any new terminal output: marks must appear.
+	{
+		let mut next = session.app().session.settings.clone();
+		next.extra_url_schemes = vec![String::from("obsidian")];
+		session.app().session.apply_settings(next);
+		session.app().render();
+	}
+	run(&mut session, "wait 100");
+	assert!(
+		url_marks(&mut session) >= 1,
+		"adding extra_url_schemes must invalidate phone link marks on an unchanged screen"
+	);
+
+	// Remove `obsidian` without writing any new terminal output: marks must
+	// clear.
+	{
+		let mut next = session.app().session.settings.clone();
+		next.extra_url_schemes.clear();
+		session.app().session.apply_settings(next);
+		session.app().render();
+	}
+	run(&mut session, "wait 100");
+	assert_eq!(
+		url_marks(&mut session),
+		0,
+		"removing extra_url_schemes must clear phone link marks on an unchanged screen"
 	);
 }
