@@ -20,8 +20,6 @@ pub(super) struct Frozen {
 	/// The frame's [`Shown::version`], bumped whenever the held frame changes
 	/// so equal values always read equal runs.
 	version:        u64,
-	/// Whether the held frame came from the alternate screen.
-	alt_screen:     bool,
 	/// What it draws.
 	frame:          Frame,
 	/// The absolute line number of the first row.
@@ -40,6 +38,9 @@ pub(super) struct Frozen {
 pub(super) struct Frame {
 	/// The grid's rows.
 	pub(super) lines:       Vec<Line>,
+	/// Whether they are the alternate screen's: the program may switch
+	/// buffers while the update holds.
+	pub(super) alt_screen:  bool,
 	/// The cursor's (row, column), shown or hidden ([`Screen::cursor_cell`]).
 	pub(super) cursor:      Option<(u16, u16)>,
 	/// Whether the cursor was shown (DECTCEM).
@@ -112,7 +113,7 @@ impl Screen {
 		for line in &mut frame.lines {
 			line.fit(cols);
 		}
-		let drop = if !frozen.alt_screen && rows < frame.lines.len() {
+		let drop = if !frame.alt_screen && rows < frame.lines.len() {
 			crate::reflow::content_rows(frame.lines.iter()).saturating_sub(rows)
 		} else {
 			0
@@ -128,18 +129,29 @@ impl Screen {
 		frame.cursor = frame
 			.cursor
 			.map(|(row, col)| (row.saturating_sub(drop_u16).min(last(rows)), col.min(last(cols))));
-		frozen.first = self.scroll.pushed;
+		frozen.first += drop as u64;
 		frozen.selection = None;
 		frozen.version = NEXT_VERSION.fetch_add(1, Ordering::Relaxed);
 	}
 
-	/// Re-aligns a held frame's absolute row base and version after deferred
-	/// scrollback reflow shifts [`Screen::lines_pushed`].
-	pub(super) fn sync_held_offset(&mut self) {
+	/// Where a held main-screen frame's first row is among the scrollback's
+	/// lines and the grid's after them; `None` once that line was evicted.
+	pub(super) fn held_main_row(&self) -> Option<usize> {
+		let frozen = self.vt.frozen.as_ref()?;
+		if frozen.frame.alt_screen {
+			return None;
+		}
+		let oldest = self.scroll.pushed - self.scroll.history.len() as u64;
+		usize::try_from(frozen.first.checked_sub(oldest)?).ok()
+	}
+
+	/// Moves a held frame's absolute line numbers by `delta` with the lines
+	/// they name, dropping its selection as the live screen's is.
+	pub(super) fn shift_held(&mut self, delta: i64) {
 		let Some(frozen) = self.vt.frozen.as_mut() else {
 			return;
 		};
-		frozen.first = self.scroll.pushed;
+		frozen.first = frozen.first.wrapping_add_signed(delta);
 		frozen.selection = None;
 		frozen.version = NEXT_VERSION.fetch_add(1, Ordering::Relaxed);
 	}
@@ -148,6 +160,7 @@ impl Screen {
 	pub(super) fn freeze(&mut self) {
 		self.hold(Frame {
 			lines:       self.grid.iter().cloned().collect(),
+			alt_screen:  self.alt_screen(),
 			cursor:      self.cursor_cell_at(0),
 			show_cursor: self.modes.show_cursor,
 			shape:       self.look.cursor_shape,
@@ -163,7 +176,6 @@ impl Screen {
 		self.vt.frozen = Some(Frozen {
 			id: version,
 			version,
-			alt_screen: self.alt_screen(),
 			frame,
 			first: self.scroll.pushed,
 			selection: self.selection.range(),
@@ -382,6 +394,17 @@ mod tests {
 		shown.runs(row).into_iter().map(|run| run.text).collect()
 	}
 
+	/// The live line numbered `abs` as text.
+	fn live_text(s: &Screen, abs: u64) -> String {
+		let line = s.line_at_abs(abs).expect("a kept line");
+		line
+			.cells()
+			.iter()
+			.filter(|cell| !cell.is_blank())
+			.map(|cell| cell.ch())
+			.collect()
+	}
+
 	#[test]
 	fn a_held_update_shows_the_frame_it_began_on() {
 		let mut s = Screen::new(10, 3);
@@ -436,18 +459,19 @@ mod tests {
 	}
 
 	#[test]
-	fn resizing_a_held_update_updates_version_abs_row_and_keeps_bottom_content() {
+	fn resizing_a_held_update_keeps_its_bottom_rows_and_their_numbers() {
 		let mut s = Screen::with_config(10, 4, crate::Config {
 			scrollback_lines: 20,
 			..crate::Config::default()
 		});
 		s.feed(b"r0\r\nr1\r\nr2\r\nr3");
-		s.select((0, 0), (0, 1));
+		s.select((2, 0), (2, 1));
 		s.feed(b"\x1b[?2026h\r\npartial");
 		let held_id = s.held_frame();
+		let r2 = s.shown().abs_row(2);
 		let version_before = s.shown().version();
 		let stamp_before = s.shown().row_stamp(0);
-		assert!(s.shown().runs(0)[0].selected);
+		assert!(s.shown().runs(2)[0].selected);
 		assert_eq!(s.shown().cursor(), Some((3, 2)));
 
 		s.resize(10, 2);
@@ -461,8 +485,9 @@ mod tests {
 			"main-screen shrink spills top rows instead of chopping bottom content"
 		);
 		assert_eq!(s.shown().cursor(), Some((1, 2)), "cursor shifts up with spilled rows");
-		assert_eq!(s.shown().abs_row(0), s.lines_pushed(), "abs_row tracks resized scrollback");
-		assert!(s.shown().runs(0).iter().all(|run| !run.selected), "resize drops held selection");
+		assert_eq!(s.shown().abs_row(0), r2, "r2 keeps its number, whatever scrolled since");
+		assert_eq!(live_text(&s, r2), "r2");
+		assert!(s.shown().runs(0).iter().all(|run| !run.selected), "the selection on r2 clears");
 
 		// A width-only change also bumps the shown version.
 		let mut s = Screen::new(10, 2);
@@ -473,6 +498,54 @@ mod tests {
 		assert_eq!(s.held_frame(), wide_id);
 		assert_ne!(s.shown().version(), wide_version);
 		assert_eq!(text(s.shown(), 0), "abcde");
+	}
+
+	#[test]
+	fn rewrapping_under_a_held_update_keeps_its_first_row_number_on_its_line() {
+		let mut s = Screen::with_config(8, 3, crate::Config {
+			scrollback_lines: 40,
+			..crate::Config::default()
+		});
+		s.feed(b"previous\r\nabcdefg\r\nhijklmn\r\nopqrstu\x1b[?2026h\r\n1\r\n2");
+		assert_eq!(text(s.shown(), 0), "abcdefg");
+		// Narrower and shorter at once: `abcdefg` leaves the held frame.
+		s.resize(5, 2);
+		assert_eq!(text(s.shown(), 0), "hijkl");
+		assert_eq!(live_text(&s, s.shown().abs_row(0)), "hijkl");
+		s.resize(8, 2);
+		assert_eq!(live_text(&s, s.shown().abs_row(0)), "hijklmn");
+	}
+
+	#[test]
+	fn a_restored_held_update_resizes_as_the_original_does() {
+		let config = || crate::Config { scrollback_lines: 20, ..crate::Config::default() };
+		let shrink = |mut s: Screen| {
+			s.resize(10, 2);
+			[text(s.shown(), 0), text(s.shown(), 1)]
+		};
+		// The buffer switches either way while the update holds.
+		for (output, rows) in [
+			(&b"r0\r\nr1\r\nr2\r\nr3\x1b[?2026h\x1b[?1049hlive"[..], ["r2", "r3"]),
+			(&b"\x1b[?1049hr0\r\nr1\r\nr2\r\nr3\x1b[?2026h\x1b[?1049llive"[..], ["r0", "r1"]),
+		] {
+			let mut s = Screen::with_config(10, 4, config());
+			s.feed(output);
+			let copy = Screen::restore(&s.save(), config()).expect("restores");
+			assert_eq!(shrink(s), rows);
+			assert_eq!(shrink(copy), rows);
+		}
+	}
+
+	#[test]
+	fn restoring_history_above_a_held_update_moves_its_row_numbers() {
+		let mut s = Screen::new(10, 2);
+		s.feed(b"a\r\nb\r\nc\r\nd\x1b[?2026h\rlive");
+		let mut copy = Screen::restore(&s.save(), crate::Config::default()).expect("restores");
+		copy
+			.restore_history(&s.save_history())
+			.expect("restores history");
+		assert_eq!(text(copy.shown(), 0), "c");
+		assert_eq!(live_text(&copy, copy.shown().abs_row(0)), "c");
 	}
 
 	#[test]
@@ -493,26 +566,32 @@ mod tests {
 	}
 
 	#[test]
-	fn settling_deferred_reflow_keeps_held_abs_row_aligned() {
+	fn settling_deferred_reflow_keeps_the_held_row_number_on_its_line() {
 		let mut s = Screen::with_config(40, 6, crate::Config {
-			scrollback_lines: 2000,
+			scrollback_lines: 5000,
 			..crate::Config::default()
 		});
 		for i in 0..600 {
-			s.feed(format!("line {i:04} {}\r\n", "x".repeat(50)).as_bytes());
+			s.feed(format!("line{i:04}{}\r\n", "x".repeat(50)).as_bytes());
 		}
-		s.feed(b"\x1b[?2026hpartial");
+		s.feed(b"tail\r\n\x1b[?2026h");
+		// Hidden output pushes the held rows past what a drag rewraps.
+		for _ in 0..2000 {
+			s.feed(b"hidden\r\n");
+		}
 		let held_id = s.held_frame();
+		let first = "line0598xxxxxxxxxxxx";
 		s.resize_interactive(20, 6);
 		assert!(s.has_deferred_reflow());
+		assert_eq!(text(s.shown(), 0), first);
+		assert_eq!(live_text(&s, s.shown().abs_row(0)), first);
 		let interactive_version = s.shown().version();
 		let interactive_pushed = s.lines_pushed();
-		assert_eq!(s.shown().abs_row(0), interactive_pushed);
 		s.settle_reflow();
 		assert!(!s.has_deferred_reflow());
 		assert_ne!(s.lines_pushed(), interactive_pushed);
 		assert_eq!(s.held_frame(), held_id);
-		assert_eq!(s.shown().abs_row(0), s.lines_pushed());
+		assert_eq!(live_text(&s, s.shown().abs_row(0)), first);
 		assert_ne!(s.shown().version(), interactive_version);
 	}
 }
