@@ -8117,6 +8117,7 @@ fn an_older_window_hears_a_large_ui_entry_failed() {
 fn a_resize_defers_cold_scrollback_reflow_and_preserves_capture_and_paging() {
 	let (_wakeup, notes) = channel().expect("channel");
 	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	let epoch = daemon.epoch;
 	fed_pane(&mut daemon, 7, "");
 	let text = (0..1500).fold(String::new(), |mut s, n| {
 		let _ =
@@ -8124,6 +8125,9 @@ fn a_resize_defers_cold_scrollback_reflow_and_preserves_capture_and_paging() {
 		s
 	});
 	written(&mut daemon, 7, text.as_bytes());
+	while daemon.panes[&7].term.backlogged() {
+		daemon.output(7);
+	}
 	let expected = {
 		let mut eager = stencil_term::Screen::new(20, 4);
 		eager.feed(text.as_bytes());
@@ -8158,6 +8162,17 @@ fn a_resize_defers_cold_scrollback_reflow_and_preserves_capture_and_paging() {
 		"scrollback capture settles deferred reflow without losing lines"
 	);
 	assert!(!daemon.panes[&7].term.has_deferred_reflow());
+
+	// A fresh Sync on a deferred-reflow pane settles before sending Synced so
+	// its anchor (`lines`, `generation`) matches subsequent HistoryPage calls.
+	daemon.resize_pane(7, (16, 4, 0, 0));
+	assert!(daemon.panes[&7].term.has_deferred_reflow());
+	let anchor = synced_afresh(&synced(&mut daemon, &window, 1, 7, epoch, None));
+	assert!(!daemon.panes[&7].term.has_deferred_reflow());
+	assert_eq!(anchor.0, daemon.panes[&7].term.screen().lines_pushed());
+	assert_eq!(anchor.1, daemon.panes[&7].term.screen().history_generation());
+	let page = paged(&mut daemon, &window, 1, 7, anchor);
+	assert!(matches!(&page[..], [Reply::History { cols: 16, .. }]), "{page:?}");
 }
 
 #[cfg(unix)]

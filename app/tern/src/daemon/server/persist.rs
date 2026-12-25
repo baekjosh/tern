@@ -214,9 +214,14 @@ impl Daemon {
 				p.shadow.is_none()
 					&& p.cc.is_none()
 					&& ((pane_due && p.state_dirty) || !p.persisted)
-					&& !p.term.has_deferred_reflow()
+					&& (!p.term.has_deferred_reflow() || self.saves.resume_dirty)
 			})
 			.map(|(&pane, p)| {
+				if p.term.has_deferred_reflow() {
+					p.term.settle_reflow();
+					p.sent.numbered(p.seq, p.term.screen().history_generation());
+					self.backlog.reflow.remove(&pane);
+				}
 				p.state_dirty = false;
 				p.persisted = true;
 				awaiting.get(&pane).map_or_else(

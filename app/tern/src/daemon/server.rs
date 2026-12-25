@@ -4051,28 +4051,38 @@ impl Daemon {
 			}
 		};
 		let mut saved = None;
-		let replay = p
-			.sent
-			.since_for(current, p.seq, epoch, have)
-			.filter(|frames| {
-				let size: usize = frames.clone().map(SharedFrame::len).sum();
-				size <= CHEAP_REPLAY || {
-					if live_checkpoint && !p.term.screen().can_save_live() {
-						return true;
-					}
-					let screen = save_screen(p.term.screen());
-					let cheaper = size < screen.len();
-					saved = Some(screen);
-					cheaper
-				}
-			});
 		let mut frames = Vec::new();
-		let replayed = replay.is_some();
-		let screen = p.term.screen();
-		let (lines, generation) = if let Some(replay) = replay {
+		let replayed = if let Some(replay) =
+			p.sent
+				.since_for(current, p.seq, epoch, have)
+				.filter(|frames| {
+					let size: usize = frames.clone().map(SharedFrame::len).sum();
+					size <= CHEAP_REPLAY || {
+						if live_checkpoint && !p.term.screen().can_save_live() {
+							return true;
+						}
+						let screen = save_screen(p.term.screen());
+						let cheaper = size < screen.len();
+						saved = Some(screen);
+						cheaper
+					}
+				}) {
 			frames.extend(replay.cloned());
+			true
+		} else {
+			false
+		};
+		let (lines, generation) = if replayed {
 			(0, 0)
 		} else {
+			if p.term.has_deferred_reflow() {
+				p.term.settle_reflow();
+				self.backlog.reflow.remove(&pane);
+				saved = None;
+			}
+			let numbering = p.term.screen().history_generation();
+			p.sent.numbered(p.seq, numbering);
+			let screen = p.term.screen();
 			if live_checkpoint && !screen.can_save_live() {
 				if let Some(client) = self.clients.get_mut(&from) {
 					client.view.pause(pane, u64::MAX);
