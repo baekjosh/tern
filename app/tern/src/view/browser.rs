@@ -1706,35 +1706,21 @@ mod tests {
 		assert!(super::super::keys::kept(&app, &press('k', cmd)), "⌘K palette stays Tern");
 		assert!(super::super::keys::kept(&app, &press('1', alt)), "⌥1 tab chord stays untouched");
 
-		// Native menu bar declines SplitRight and Find (disabled + menu_action
-		// no-op).
+		// Native menu bar keeps SplitRight and Find enabled and clickable,
+		// omitting only their colliding key equivalents while App Mode is
+		// focused.
 		assert!(super::super::window::menu_declines(&app, Command::SplitRight));
 		assert!(super::super::window::menu_declines(&app, Command::Find));
-		let panes_before = app.session.tab().expect("tab").root.leaves().len();
-		app.menu_action(Command::SplitRight.id());
-		assert_eq!(
-			app.session.tab().expect("tab").root.leaves().len(),
-			panes_before,
-			"declined SplitRight menu action must not split Tern"
-		);
-		app.menu_action(Command::Find.id());
-		assert!(
-			!super::super::find::is_open(&app),
-			"declined Find menu action must not open find bar"
-		);
-
-		// Menu bar items themselves report enabled == false while App Mode is
-		// focused.
 		if let Some(bar) = super::super::window::menu_bar(&app) {
 			let entries =
 				stencil_platform::menu::resolve(&bar, stencil_platform::menu::Target::Mac, "Tern");
-			let find_enabled = |target_id: &str| {
-				fn walk(entries: &[stencil_platform::menu::Entry], id: &str) -> Option<bool> {
+			let find_item = |target_id: &str| {
+				fn walk(entries: &[stencil_platform::menu::Entry], id: &str) -> Option<(bool, bool)> {
 					for e in entries {
 						match e {
 							stencil_platform::menu::Entry::Item(i) if matches!(&i.command, stencil_platform::menu::Command::Id(s) if s == id) =>
 							{
-								return Some(i.enabled);
+								return Some((i.enabled, i.accelerator.is_some()));
 							},
 							stencil_platform::menu::Entry::Branch(b) => {
 								if let Some(found) = walk(&b.entries, id) {
@@ -1748,12 +1734,95 @@ mod tests {
 				}
 				walk(&entries, target_id)
 			};
-			assert_eq!(find_enabled(Command::SplitRight.id()), Some(false));
-			assert_eq!(find_enabled(Command::Find.id()), Some(false));
+			assert_eq!(find_item(Command::SplitRight.id()), Some((true, false)));
+			assert_eq!(find_item(Command::Find.id()), Some((true, false)));
 		}
 
-		// Exiting App Mode restores Tern ownership of every chord and re-enables
-		// menu items.
+		// User-remapped SplitRight chord (non-colliding) stays owned by Tern in
+		// App Mode.
+		let mut remapped = app.session.settings.clone();
+		let alt_cmd_d = super::super::keymap::extra_key(&remapped, "alt+cmd+d").expect("chord");
+		super::super::keymap::bind(
+			&mut remapped,
+			&alt_cmd_d,
+			&super::super::keymap::Action::Run(Command::SplitRight),
+		);
+		let (remapped_map, _) = super::super::keymap::Keymap::on(
+			stencil_termview::Keyboard::Apple,
+			&remapped,
+			&crate::plugins::PluginKeys::default(),
+		);
+		let alt_cmd = Modifiers { primary: true, alt: true, ..Modifiers::default() };
+		assert!(
+			super::super::keys::kept_with(
+				&app,
+				&remapped_map,
+				stencil_termview::Keyboard::Apple,
+				&press('d', alt_cmd),
+			),
+			"remapped SplitRight stays owned by Tern in App Mode"
+		);
+
+		// PC non-colliding defaults (Ctrl+Shift+Enter, Ctrl+Shift+[,
+		// Ctrl+Shift+]) stay owned by Tern in App Mode, while Ctrl+F still passes
+		// through.
+		let (pc_map, _) = super::super::keymap::Keymap::on(
+			stencil_termview::Keyboard::Linux,
+			&Settings::default(),
+			&crate::plugins::PluginKeys::default(),
+		);
+		let ctrl_shift = Modifiers { primary: true, shift: true, ..Modifiers::default() };
+		assert!(
+			super::super::keys::kept_with(
+				&app,
+				&pc_map,
+				stencil_termview::Keyboard::Linux,
+				&KeyPress::new(Key::Enter, ctrl_shift),
+			),
+			"PC Ctrl+Shift+Enter SplitRight stays owned by Tern in App Mode"
+		);
+		assert!(
+			super::super::keys::kept_with(
+				&app,
+				&pc_map,
+				stencil_termview::Keyboard::Linux,
+				&KeyPress::new(Key::Char('['), ctrl_shift),
+			),
+			"PC Ctrl+Shift+[ PrevPane stays owned by Tern in App Mode"
+		);
+		assert!(
+			super::super::keys::kept_with(
+				&app,
+				&pc_map,
+				stencil_termview::Keyboard::Linux,
+				&KeyPress::new(Key::Char(']'), ctrl_shift),
+			),
+			"PC Ctrl+Shift+] NextPane stays owned by Tern in App Mode"
+		);
+		assert!(
+			!super::super::keys::kept_with(
+				&app,
+				&pc_map,
+				stencil_termview::Keyboard::Linux,
+				&press('f', cmd),
+			),
+			"PC Ctrl+F still passes through to the web app in App Mode"
+		);
+
+		// Explicit menu click for SplitRight still splits around an App Mode
+		// block.
+		let panes_before = app.session.tab().expect("tab").root.leaves().len();
+		app.menu_action(Command::SplitRight.id());
+		assert_eq!(
+			app.session.tab().expect("tab").root.leaves().len(),
+			panes_before + 1,
+			"explicit Shell › Split Right menu action still splits around App Mode"
+		);
+
+		// Refocus the App Mode browser block, then exit App Mode and verify
+		// accelerators and Tern ownership are restored.
+		app.session.focus(_id);
+		app.render();
 		Command::AppMode.run(&mut app);
 		assert!(!focused_app_mode(&app));
 		assert!(super::super::keys::kept(&app, &press('d', cmd)));
@@ -1761,5 +1830,31 @@ mod tests {
 		assert!(super::super::keys::kept(&app, &press('l', cmd)));
 		assert!(!super::super::window::menu_declines(&app, Command::SplitRight));
 		assert!(!super::super::window::menu_declines(&app, Command::Find));
+		if let Some(bar) = super::super::window::menu_bar(&app) {
+			let entries =
+				stencil_platform::menu::resolve(&bar, stencil_platform::menu::Target::Mac, "Tern");
+			let has_accel = |target_id: &str| {
+				fn walk(entries: &[stencil_platform::menu::Entry], id: &str) -> Option<bool> {
+					for e in entries {
+						match e {
+							stencil_platform::menu::Entry::Item(i) if matches!(&i.command, stencil_platform::menu::Command::Id(s) if s == id) =>
+							{
+								return Some(i.accelerator.is_some());
+							},
+							stencil_platform::menu::Entry::Branch(b) => {
+								if let Some(found) = walk(&b.entries, id) {
+									return Some(found);
+								}
+							},
+							_ => {},
+						}
+					}
+					None
+				}
+				walk(&entries, target_id)
+			};
+			assert_eq!(has_accel(Command::SplitRight.id()), Some(true));
+			assert_eq!(has_accel(Command::Find.id()), Some(true));
+		}
 	}
 }

@@ -1031,7 +1031,11 @@ impl Keymap {
 	}
 
 	/// [`Keymap::new`] for the modifiers `keyboard` reports.
-	fn on(keyboard: Keyboard, settings: &Settings, plugin: &PluginKeys) -> (Self, Vec<String>) {
+	pub(super) fn on(
+		keyboard: Keyboard,
+		settings: &Settings,
+		plugin: &PluginKeys,
+	) -> (Self, Vec<String>) {
 		Self::layered(keyboard, settings, plugin, &settings.keybinds)
 	}
 

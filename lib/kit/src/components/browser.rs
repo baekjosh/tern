@@ -382,74 +382,29 @@ fn same_origin(a: &str, b: &str) -> bool {
 }
 
 /// Strict canonical origin for App Mode origin-locking:
-/// - `http://` and `https://`: `scheme://host[:port]` (lowercased, userinfo
-///   stripped, default port 80/443 elided; malformed hosts or ports fail closed
-///   with `None`).
+/// - `http://` and `https://`: browser-canonical WHATWG origin via `url::Url`
+///   (`scheme://host[:port]`, IPv6 normalized, userinfo stripped, default port
+///   80/443 elided; malformed hosts/ports fail closed with `None`).
 /// - `file://`: exact file URL without `?query` or `#fragment` (empty path
 ///   fails closed with `None`), so same-file SPA hash/query transitions stay in
 ///   App Mode while navigations to another file or to `http(s)` exit it.
 /// - Any other scheme (`about:`, `data:`, `javascript:`, blank): `None`.
 pub fn app_origin(url: &str) -> Option<String> {
 	let url = url.trim();
-	let (scheme, rest) = url.split_once("://")?;
-	if scheme.eq_ignore_ascii_case("file") {
+	if let Some((scheme, rest)) = url.split_once("://")
+		&& scheme.eq_ignore_ascii_case("file")
+	{
 		let path = rest.split(['?', '#']).next().unwrap_or_default();
 		return (!path.is_empty()).then(|| format!("file://{path}"));
 	}
-	let scheme_lower = if scheme.eq_ignore_ascii_case("http") {
-		"http"
-	} else if scheme.eq_ignore_ascii_case("https") {
-		"https"
-	} else {
-		return None;
-	};
-	let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
-	let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-	if hostport.is_empty() {
+	let parsed = url::Url::parse(url).ok()?;
+	if !matches!(parsed.scheme(), "http" | "https") {
 		return None;
 	}
-	let (host, port) = if let Some(after) = hostport.strip_prefix('[') {
-		let (ipv6, tail) = after.split_once(']')?;
-		if ipv6.is_empty() {
-			return None;
-		}
-		let port = if tail.is_empty() {
-			None
-		} else {
-			let p = tail.strip_prefix(':')?;
-			if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-				return None;
-			}
-			Some(p)
-		};
-		(&hostport[..ipv6.len() + 2], port)
-	} else if let Some((h, p)) = hostport.rsplit_once(':') {
-		if h.is_empty() || h.contains(':') || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-			return None;
-		}
-		(h, Some(p))
-	} else {
-		(hostport, None)
-	};
-	if host.is_empty() || host.chars().any(char::is_whitespace) {
-		return None;
+	match parsed.origin() {
+		url::Origin::Tuple(..) => Some(parsed.origin().ascii_serialization()),
+		url::Origin::Opaque(_) => None,
 	}
-	let port = match port {
-		Some(p) => {
-			let n: u16 = p.parse().ok()?;
-			if (scheme_lower == "http" && n == 80) || (scheme_lower == "https" && n == 443) {
-				None
-			} else {
-				Some(n)
-			}
-		},
-		None => None,
-	};
-	let host = host.to_ascii_lowercase();
-	Some(match port {
-		Some(p) => format!("{scheme_lower}://{host}:{p}"),
-		None => format!("{scheme_lower}://{host}"),
-	})
 }
 
 /// Whether two addresses share the same strict App Mode origin.
@@ -3766,6 +3721,9 @@ mod tests {
 		assert!(same_app_origin("http://example.com:80/a", "http://example.com/b"));
 		assert!(same_app_origin("https://example.com:443/a", "https://example.com/b"));
 		assert!(same_app_origin("http://[::1]:3000/a", "http://[::1]:3000/b"));
+		assert!(same_app_origin("http://[0:0:0:0:0:0:0:1]:3000/a", "http://[::1]:3000/b"));
+		assert_eq!(app_origin("http://[not-ip]/"), None);
+		assert!(same_app_origin("http://user:pass@localhost:3000/a", "http://localhost:3000/b"));
 		// Prefix spoofs, port changes, scheme changes, and userinfo spoofs must
 		// fail closed.
 		assert_eq!(app_origin("http://localhost:3000.example.com/"), None);
