@@ -2697,6 +2697,9 @@ fn passive_mirror_tracks_holders_geometry_at_output_boundary_and_returns_credit(
 		credit: 80,
 	});
 	term.pump();
+	while term.backlogged() {
+		term.pump();
+	}
 	assert_eq!((term.screen().cols(), term.screen().rows()), (25, 12));
 	let bottom: String = term
 		.screen()
@@ -2714,7 +2717,30 @@ fn passive_mirror_tracks_holders_geometry_at_output_boundary_and_returns_credit(
 	// Reconnect assigns a fresh conn_id and clears stale holder ownership.
 	client.shared.end_pending("dropped");
 	client.shared.welcomed(9, wire::VERSION, None);
+	drain(&sent);
 	assert!(!client.holds_sizing(1), "holder cleared across reconnect");
+
+	// A focused viewer whose passive fit cached a size while `holder == None`
+	// flushes that size as soon as `Synced { holder: Some(0) }` arrives, even
+	// when its box already matches the snapshot's dimensions.
+	client.set_focused(true);
+	client.report_size(1, 20, 8, 160, 136);
+	assert_eq!(drain(&sent), none(), "waits while holder is unknown");
+	client.shared.apply(Reply::Synced {
+		pane:       1,
+		seq:        7,
+		lines:      0,
+		replayed:   false,
+		gone:       false,
+		generation: 0,
+		child_pid:  None,
+		holder:     Some(0),
+	});
+	assert_eq!(
+		drain(&sent),
+		[Request::Resize { pane: 1, cols: 20, rows: 8, width: 160, height: 136 }],
+		"vacant holder flushes cached size from focused shown pane"
+	);
 }
 
 #[test]

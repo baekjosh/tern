@@ -977,6 +977,9 @@ impl Shared {
 				if let Some(inbox) = inbox {
 					inbox.push_resize(cols, rows);
 				}
+				if focused && holder == 0 {
+					self.flush_unsent_shown(false);
+				}
 				self.notify(Capability::Session);
 			},
 			Reply::Blob { pane, id, mime, bytes } => {
@@ -1310,6 +1313,9 @@ impl Shared {
 						.pull
 						.synced(pane, (seq, lines, generation), replayed, gone, out);
 				});
+				if !gone && holder == Some(0) && self.focused() {
+					self.flush_unsent_shown(false);
+				}
 				self.notify(Capability::Session);
 			},
 			// A restart answers at once, then (as [`Reply::Error`]) when the

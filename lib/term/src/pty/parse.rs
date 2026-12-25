@@ -181,7 +181,9 @@ impl Parsed {
 						self.screen.queue_relayed_image(image);
 					},
 					Some(Output::Resize { cols, rows }) => {
-						if (cols, rows) != (self.screen.cols(), self.screen.rows()) {
+						if self.screen.mid_sequence() {
+							self.after_token.push(Output::Resize { cols, rows });
+						} else if (cols, rows) != (self.screen.cols(), self.screen.rows()) {
 							self.screen.resize(cols, rows);
 							changed = true;
 						}
@@ -1451,6 +1453,9 @@ mod tests {
 		inbox.push_resize(12, 6);
 		inbox.push(b"\x1b[6;1Hnew-row6");
 		assert!(term.pump());
+		while term.backlogged() {
+			term.pump();
+		}
 		assert_eq!((term.screen().cols(), term.screen().rows()), (12, 6));
 		let row3: String = term
 			.screen()
