@@ -306,6 +306,36 @@ fn a_hello_nobody_takes_is_silent() {
 	assert!(matches!(ConnectError::from(error), ConnectError::Silent));
 }
 
+/// A daemon saving its state holds its lock and may still accept: the
+/// wait for it to go asks the lock first, so it makes no connection for
+/// the daemon to take as a window and detach while it stops.
+#[cfg(unix)]
+#[test]
+fn waiting_for_a_stopping_daemon_connects_to_nothing_while_it_holds_its_lock() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let socket = super::super::private_socket(dir.path());
+	let (claim, listener) = transport::bind(&socket)
+		.expect("listens")
+		.expect("private socket");
+	let mut listener = listener.into_async().expect("registers");
+	let accepted = Arc::new(AtomicUsize::new(0));
+	let io = stencil_os::io(stencil_thread::Qos::User);
+	let accepting = io.spawn({
+		let accepted = Arc::clone(&accepted);
+		async move {
+			while let Ok(Some(_)) = listener.accept().await {
+				accepted.fetch_add(1, Ordering::Relaxed);
+			}
+		}
+	});
+	assert!(!gone_within(&socket, Duration::from_millis(80)), "it holds its lock");
+	assert_eq!(accepted.load(Ordering::Relaxed), 0, "nothing connected to it");
+	drop(claim);
+	io.block_on(accepting)
+		.expect("the accept task ends with the claim");
+	assert!(gone_within(&socket, Duration::from_secs(1)), "the lock and the socket are free");
+}
+
 /// Why [`Refusing`] cannot become another build in place.
 #[cfg(unix)]
 const NO_HANDOFF: &str = "cannot write the handoff file";
