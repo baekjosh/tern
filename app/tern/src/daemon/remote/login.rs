@@ -20,9 +20,9 @@
 //!    ([`upgrade_outdated`]: after `tern remote update` restarted the service,
 //!    each user's daemon follows as their first window reconnects) — else,
 //!    unless the user stopped their sessions at the machine (the client hears
-//!    so: `daemon::held_refusal_in`), starts `tern daemon` as the user — new
-//!    session, `setlogin` (macOS), the user's groups ([`groups`]), gid, uid,
-//!    home, the login environment, no descriptor but its standard three
+//!    so: [`session_daemon`]), starts `tern daemon` as the user — new session,
+//!    `setlogin` (macOS), the user's groups ([`groups`]), gid, uid, home, the
+//!    login environment, no descriptor but its standard three
 //!    ([`close_inherited`]) — and waits for it;
 //! 6. prints `ready SOCKET` (or `error MESSAGE`) and waits for end of input,
 //!    then marks the `utmpx` record dead and closes the PAM session.
@@ -403,6 +403,62 @@ fn parse(args: &[String]) -> Result<Args, String> {
 	})
 }
 
+/// Variable `key` of the login environment `env`.
+fn var(env: &[(String, String)], key: &str) -> Option<OsString> {
+	env.iter()
+		.find(|(k, _)| k == key)
+		.map(|(_, v)| OsString::from(v))
+}
+
+/// Has `account`'s daemon listen on `socket`: the one that runs there, an
+/// outdated one become this build ([`upgrade_outdated`]), else one started
+/// for the login whose environment is `env` ([`start_daemon_as`]) and
+/// waited for.
+///
+/// None is started while the account's user has their sessions stopped at
+/// the machine (`daemon::held_refusal_in`). That is asked in `env`: this
+/// helper's own environment is root's, whose state directory is not the
+/// account's. Root only looks whether the marker is there, so one planted
+/// in the account's directories refuses that account's daemon and nothing
+/// else.
+///
+/// # Errors
+/// What the client hears: that its sessions were stopped, or that the
+/// daemon did not start.
+fn session_daemon(
+	account: &Account,
+	groups: Vec<libc::gid_t>,
+	env: &[(String, String)],
+	socket: &Path,
+) -> Result<(), String> {
+	if let Ok(daemon) = connect_owned(socket, account.uid) {
+		upgrade_outdated(daemon);
+		return Ok(());
+	}
+	let lookup = |key: &str| var(env, key);
+	if let Some(why) = crate::daemon::held_refusal_in(
+		socket,
+		&crate::daemon::identity::hostname(),
+		Env::new(&lookup),
+	) {
+		return Err(why);
+	}
+	start_daemon_as(account, groups, env, socket).map_err(|error| {
+		stencil_i18n::tr!(
+			"daemon.remote_login.start_session",
+			error = stencil_i18n::Arg::display(&error),
+		)
+	})?;
+	let deadline = Instant::now() + STARTUP;
+	while connect_owned(socket, account.uid).is_err() {
+		if Instant::now() >= deadline {
+			return Err(String::from("the session daemon did not start"));
+		}
+		std::thread::sleep(Duration::from_millis(20));
+	}
+	Ok(())
+}
+
 /// `tern remote login …` (run by the system service as root, one per
 /// connection; see the [module docs](self)).
 pub(super) fn main(args: &[String]) -> ExitCode {
@@ -444,41 +500,12 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 		tracing::warn!(pid, "cannot write login record");
 	}
 	let env = login_env(&account, &pam_env, &args.identity, |k| std::env::var(k).ok());
-	let lookup = |key: &str| {
-		env.iter()
-			.find(|(k, _)| k == key)
-			.map(|(_, v)| OsString::from(v))
-	};
+	let lookup = |key: &str| var(&env, key);
 	let Some(socket) = crate::daemon::socket_path_in(Env::new(&lookup)) else {
 		return fail("no directory for the user's daemon socket");
 	};
-	if let Ok(daemon) = connect_owned(&socket, account.uid) {
-		upgrade_outdated(daemon);
-	} else {
-		// Asked in the login environment: this helper's own is root's, whose
-		// state directory is not the account's. Root only looks whether the
-		// marker is there, so one planted in the account's directories
-		// refuses that account's daemon and nothing else.
-		if let Some(why) = crate::daemon::held_refusal_in(
-			&socket,
-			&crate::daemon::identity::hostname(),
-			Env::new(&lookup),
-		) {
-			return fail(&why);
-		}
-		if let Err(error) = start_daemon_as(&account, groups, &env, &socket) {
-			return fail(&stencil_i18n::tr!(
-				"daemon.remote_login.start_session",
-				error = stencil_i18n::Arg::display(&error),
-			));
-		}
-		let deadline = Instant::now() + STARTUP;
-		while connect_owned(&socket, account.uid).is_err() {
-			if Instant::now() >= deadline {
-				return fail("the session daemon did not start");
-			}
-			std::thread::sleep(Duration::from_millis(20));
-		}
+	if let Err(why) = session_daemon(&account, groups, &env, &socket) {
+		return fail(&why);
 	}
 	stencil_trace::outln!("ready {}", socket.display());
 	let _ = io::stdout().flush();
@@ -501,7 +528,7 @@ mod tests {
 	use crate::{
 		daemon::{
 			SOCKET_ENV, held_refusal, held_refusal_in,
-			identity::{Hop, Method},
+			identity::{Hop, Method, hostname},
 			socket_path_in, state,
 		},
 		settings::CONFIG_DIR_ENV,
@@ -531,11 +558,7 @@ mod tests {
 
 	/// Reads the login environment `env`.
 	fn reader(env: &[(String, String)]) -> impl Fn(&str) -> Option<OsString> {
-		|key| {
-			env.iter()
-				.find(|(k, _)| k == key)
-				.map(|(_, v)| OsString::from(v))
-		}
+		|key| var(env, key)
 	}
 
 	#[test]
@@ -674,17 +697,32 @@ mod tests {
 		let home = tempfile::tempdir().expect("tmp");
 		let env = env_at(home.path(), &[]);
 		let lookup = reader(&env);
-		let env = Env::new(&lookup);
-		let socket = socket_path_in(env).expect("a socket");
-		assert_eq!(held_refusal_in(&socket, "desk", env), None, "one may start");
-		let marker = env
+		let socket = socket_path_in(Env::new(&lookup)).expect("a socket");
+		let marker = Env::new(&lookup)
 			.state_dir("Tern")
 			.expect("a state directory")
 			.join("held");
 		assert!(marker.starts_with(home.path()), "{}", marker.display());
 		state::hold(&marker).expect("writes");
-		assert!(held_refusal_in(&socket, "desk", env).is_some_and(|why| why.contains("desk")));
-		assert!(state::is_held(&marker), "asking leaves the marker");
+		let refusal = held_refusal_in(&socket, &hostname(), Env::new(&lookup));
+		assert!(refusal.is_some(), "held as the account sees it");
+		assert_eq!(session_daemon(&account(), Vec::new(), &env, &socket).err(), refusal);
+		assert!(state::is_held(&marker), "the marker stays");
+	}
+
+	/// A stop holds once its daemon is gone: until then a login attaches,
+	/// and the daemon tells it to quit.
+	#[test]
+	fn a_daemon_that_still_runs_is_attached_though_its_sessions_are_held() {
+		let home = tempfile::tempdir().expect("tmp");
+		let socket = home.path().join("d.sock");
+		let env = env_at(home.path(), &[(SOCKET_ENV, &socket)]);
+		let lookup = reader(&env);
+		state::hold(&home.path().join("d.sock.held")).expect("writes");
+		assert!(held_refusal_in(&socket, "desk", Env::new(&lookup)).is_some());
+		let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+		let me = Account { uid: stencil_os::user::uid(), ..account() };
+		assert_eq!(session_daemon(&me, Vec::new(), &env, &socket), Ok(()));
 	}
 
 	/// This process's environment keeps the marker of a socket that is not
