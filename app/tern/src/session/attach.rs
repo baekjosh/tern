@@ -4308,6 +4308,22 @@ impl Session {
 		}
 	}
 
+	/// Whether this window currently drives pane `id`'s grid size
+	/// ([`Client::holds_sizing`]); always true for local non-daemon panes.
+	pub fn holds_sizing(&self, id: u64) -> bool {
+		self
+			.client_of(id)
+			.is_none_or(|client| client.holds_sizing(native(id)))
+	}
+
+	/// Reports the grid size this passive viewer wants for pane `id` without
+	/// resizing its mirror screen ([`Client::report_size`]).
+	pub fn report_size(&self, id: u64, cols: u16, rows: u16, width: u16, height: u16) {
+		if let Some(client) = self.client_of(id) {
+			client.report_size(native(id), cols, rows, width, height);
+		}
+	}
+
 	/// Starts a Find pass over just the sleeping pane's unloaded chunks.
 	pub fn search_hibernated_surface(&mut self, id: u64, generation: u64, query: &str) {
 		if self.pane(id).is_none_or(|p| !p.hibernated) {

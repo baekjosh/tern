@@ -2439,6 +2439,8 @@ impl Daemon {
 				frames.extend(shared_frame(&Reply::Waking { pane, instance: p.instance }, limit));
 			}
 		}
+		let holder = (client.conn.version >= wire::RESIZE_SYNC_LEVEL)
+			.then(|| self.windows.sizing.get(&pane).copied().unwrap_or(0));
 		let synced = Reply::Synced {
 			pane,
 			seq: p.seq,
@@ -2447,6 +2449,7 @@ impl Daemon {
 			gone: false,
 			generation: h.meta.snapshot,
 			child_pid: None,
+			holder,
 		};
 		frames.extend(shared_frame(&synced, limit));
 		let client = self.clients.get_mut(&from).expect("syncing viewer");

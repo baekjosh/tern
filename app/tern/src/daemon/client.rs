@@ -1583,6 +1583,7 @@ impl Client {
 			state.inbox = Some(inbox.clone());
 			state.cold_inbox = None;
 			state.told = Some((spawn.cols, spawn.rows));
+			state.holder = (self.conn_id() != 0).then(|| self.conn_id());
 			state.strayed = false;
 			panes.pull.spawned(pane);
 			inbox
@@ -1915,6 +1916,63 @@ impl Client {
 		self
 			.shared
 			.resize_pane(pane, cols, rows, width, height, false);
+	}
+
+	/// Whether this window currently drives pane `pane`'s grid size.
+	///
+	/// Below [`wire::RESIZE_SYNC_LEVEL`] every window resizes its own mirror.
+	/// From that level on, an unfocused window or a window watching a pane
+	/// held by another viewer keeps the mirror at the holder's geometry
+	/// instead of mutating it locally.
+	pub fn holds_sizing(&self, pane: u64) -> bool {
+		if self.shared.level() < wire::RESIZE_SYNC_LEVEL {
+			return true;
+		}
+		if !self.shared.focused() {
+			return false;
+		}
+		let conn = self.conn_id();
+		let holder = self
+			.shared
+			.panes
+			.lock()
+			.map
+			.get(&pane)
+			.and_then(|state| state.holder);
+		match holder {
+			Some(0) => true,
+			Some(holder) => holder == conn,
+			None => false,
+		}
+	}
+
+	/// Records the grid size this passive viewer's layout box wants for `pane`
+	/// without resizing its mirror screen. When another viewer holds sizing,
+	/// forwards the change to the daemon so `client.view` keeps this window's
+	/// latest desired size for future handoff or focus reclaim.
+	pub fn report_size(&self, pane: u64, cols: u16, rows: u16, width: u16, height: u16) {
+		let conn = self.conn_id();
+		let size = (cols, rows, width, height);
+		let forward = {
+			let mut panes = self.shared.panes.lock();
+			let state = panes.map.entry(pane).or_default();
+			if state.size.replace(size) != Some(size) {
+				state.unsent = true;
+			}
+			let forward = state.unsent
+				&& state
+					.holder
+					.is_some_and(|holder| holder != 0 && holder != conn);
+			if forward {
+				state.unsent = false;
+			}
+			forward
+		};
+		if forward {
+			self
+				.shared
+				.send(&Request::Resize { pane, cols, rows, width, height });
+		}
 	}
 
 	/// Keeps pane `pane` after its program exits (its screen and status stay

@@ -276,6 +276,10 @@ pub(super) struct PaneState {
 	/// The columns and rows the daemon has for it, as far as this window
 	/// knows: its last screen's, or the last this window told it.
 	pub(super) told:            Option<(u16, u16)>,
+	/// Connection id whose sizes currently apply at the daemon (`Some(0)` when
+	/// unheld; `None` before the daemon says or below
+	/// [`wire::RESIZE_SYNC_LEVEL`]).
+	pub(super) holder:          Option<u64>,
 	/// Its mirror fitted a full-screen program to a size the daemon was not
 	/// told, so cells the daemon still has may be missing from it
 	/// ([`PaneState::sized`]).
@@ -545,7 +549,12 @@ impl Shared {
 				});
 			}
 		}
-		self.schedule(|panes, out| panes.pull.welcomed(version, out));
+		self.schedule(|panes, out| {
+			for state in panes.map.values_mut() {
+				state.holder = None;
+			}
+			panes.pull.welcomed(version, out);
+		});
 		self.tell_checkouts();
 		self.notify(Capability::Session);
 	}
@@ -941,6 +950,35 @@ impl Shared {
 				}
 				self.notify(Capability::Session);
 			},
+			Reply::PaneResized { pane, cols, rows, holder } => {
+				let conn = self.meta.conn.load(Ordering::Relaxed);
+				let focused = self.focused();
+				let inbox = {
+					let mut panes = self.panes.lock();
+					let state = panes.map.entry(pane).or_default();
+					let prev_holder = state.holder.replace(holder);
+					// Skip stale echoes of our own earlier frames during an
+					// active live drag so the mirror never yanks backward.
+					let stale_self_echo = holder != 0
+						&& holder == conn
+						&& prev_holder.is_some_and(|prev| prev == 0 || prev == conn)
+						&& focused
+						&& state.size.is_some_and(|(c, r, ..)| (c, r) != (cols, rows));
+					if !stale_self_echo {
+						state.told = Some((cols, rows));
+						state.strayed = false;
+					}
+					if stale_self_echo {
+						None
+					} else {
+						state.inbox.clone()
+					}
+				};
+				if let Some(inbox) = inbox {
+					inbox.push_resize(cols, rows);
+				}
+				self.notify(Capability::Session);
+			},
 			Reply::Blob { pane, id, mime, bytes } => {
 				if let Some(inbox) = self.panes.lock().blob_inbox(pane) {
 					inbox.push_blob(RelayedBlob { id, mime, bytes: Arc::from(&*bytes) });
@@ -1260,10 +1298,13 @@ impl Shared {
 				self.schedule(|state, out| state.pull.listed(epoch, panes, out));
 				self.notify(Capability::Session);
 			},
-			Reply::Synced { pane, seq, lines, replayed, gone, generation, child_pid } => {
+			Reply::Synced { pane, seq, lines, replayed, gone, generation, child_pid, holder } => {
 				self.schedule(|panes, out| {
 					if let Some(state) = panes.map.get_mut(&pane) {
 						state.child_pid = child_pid;
+					}
+					if !gone && let Some(holder) = holder {
+						panes.map.entry(pane).or_default().holder = Some(holder);
 					}
 					panes
 						.pull

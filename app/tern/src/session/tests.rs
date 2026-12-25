@@ -1818,6 +1818,7 @@ fn a_launch_never_starts_the_panes_its_daemon_runs() {
 		gone,
 		generation: 0,
 		child_pid,
+		holder: None,
 	};
 
 	// It runs there: its screen is asked for and shows.

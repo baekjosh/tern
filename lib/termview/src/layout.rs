@@ -171,10 +171,19 @@ impl Grid {
 		// ending at the rows instead would leave a gap above the dock that
 		// grows with the pane's height and snaps shut a row at a time, the
 		// tail-locked content lurching against a dock gliding with the edge.
+		let rows_h = segments::rows(rows) * row_h;
 		let floor = if dock > 0.0 {
 			f64::from(ui.box_size(self.root).h - self.cut(ui) - 2.0 * self.options.padding.y)
+		} else if has_box {
+			let box_h =
+				f64::from(ui.box_size(self.root).h - self.cut(ui) - 2.0 * self.options.padding.y);
+			if box_h > 0.0 && box_h < rows_h {
+				(box_h / row_h).floor().max(1.0) * row_h
+			} else {
+				rows_h
+			}
 		} else {
-			segments::rows(rows) * row_h
+			rows_h
 		};
 		// Seated over a slot, the dock reserves no room at the bottom.
 		let seated = if has_box {
@@ -187,7 +196,11 @@ impl Grid {
 		let back = i64::try_from(offset).unwrap_or(0);
 		if !self.view.layout.segmented() && !self.view.pixels {
 			self.view.pos = Pos { lead: 0, px: 0.0, follow: offset == 0 };
-			self.view.scroll = self.view.layout.y(-back);
+			self.view.scroll = if offset == 0 {
+				self.tail()
+			} else {
+				self.view.layout.y(-back)
+			};
 			self.view.spot = None;
 			self.layout_blocks(ui, term.screen());
 			return;

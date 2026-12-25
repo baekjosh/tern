@@ -180,6 +180,12 @@ impl Parsed {
 					Some(Output::Image(image)) => {
 						self.screen.queue_relayed_image(image);
 					},
+					Some(Output::Resize { cols, rows }) => {
+						if (cols, rows) != (self.screen.cols(), self.screen.rows()) {
+							self.screen.resize(cols, rows);
+							changed = true;
+						}
+					},
 					_ => unreachable!("byte chunks are handled above"),
 				},
 			}
@@ -1432,5 +1438,35 @@ mod tests {
 		assert!(term.pump());
 		assert!(matches!(term.events()[..], [Event::Bell]));
 		assert!(!term.backlogged());
+	}
+
+	/// `Inbox::push_resize` acts as an exact byte-stream barrier: output
+	/// queued before it parses at the old geometry, and output queued after
+	/// it parses at the new geometry without coalescing across the resize.
+	#[test]
+	fn inbox_resize_applies_at_exact_byte_boundary() {
+		let inbox = Inbox::new();
+		let mut term = Terminal::remote(Screen::new(10, 4), Silent, &inbox);
+		inbox.push(b"\x1b[?1049h\x1b[4;1Hold-row4");
+		inbox.push_resize(12, 6);
+		inbox.push(b"\x1b[6;1Hnew-row6");
+		assert!(term.pump());
+		assert_eq!((term.screen().cols(), term.screen().rows()), (12, 6));
+		let row3: String = term
+			.screen()
+			.shown()
+			.runs(3)
+			.into_iter()
+			.map(|r| r.text)
+			.collect();
+		let row5: String = term
+			.screen()
+			.shown()
+			.runs(5)
+			.into_iter()
+			.map(|r| r.text)
+			.collect();
+		assert!(row3.starts_with("old-row4"), "pre-resize row preserved: {row3:?}");
+		assert!(row5.starts_with("new-row6"), "post-resize row landed at new height: {row5:?}");
 	}
 }

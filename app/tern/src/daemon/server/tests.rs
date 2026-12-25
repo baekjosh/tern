@@ -5666,6 +5666,7 @@ fn syncing_a_pane_the_window_may_not_show_finds_it_gone() {
 			gone: true,
 			generation: 0,
 			child_pid: None,
+			holder: None,
 		}]);
 	}
 	written(&mut daemon, 7, b"hi");
@@ -5739,6 +5740,7 @@ fn a_structure_naming_another_keys_pane_takes_it_with_its_screen() {
 		gone:       true,
 		generation: 0,
 		child_pid:  None,
+		holder:     None,
 	}]);
 	written(&mut daemon, 7, b"on");
 	assert!(heard(&giver).is_empty(), "the giving window hears it no more");
@@ -5908,6 +5910,12 @@ fn a_rewrapped_scrollback_brings_a_paging_mirror_into_sync_afresh() {
 	// the next page ends before is another one now.
 	let have = daemon.panes[&7].seq;
 	daemon.resize_pane(7, (10, 4, 0, 0));
+	assert_eq!(applied(&mut daemon, &window, 1), [Reply::PaneResized {
+		pane:   7,
+		cols:   10,
+		rows:   4,
+		holder: 0,
+	}]);
 	let replies = paged(&mut daemon, &window, 1, 7, next);
 	assert!(afresh(&replies, 7, 10), "{replies:?}");
 	let anchor = synced_afresh(&replies);
@@ -8331,4 +8339,169 @@ fn resize_pane_drains_pre_resize_output_and_invalidates_alt_screen_replay() {
 		height: 160,
 	});
 	assert!(!daemon.saves.dirty);
+}
+
+#[test]
+fn multi_viewer_resize_syncs_passive_mirrors_and_gates_on_wire_level() {
+	let (_wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	let epoch = daemon.epoch;
+	fed_pane(&mut daemon, 7, "");
+
+	let v1 = hello_at(&mut daemon, 1, wire::VERSION);
+	let v2 = hello_at(&mut daemon, 2, wire::VERSION);
+	let old = hello_at(&mut daemon, 3, wire::RESIZE_SYNC_LEVEL - 1);
+	let remote = join(&mut daemon, 5);
+	daemon.note(Note::Request(5, remote_hello(wire::VERSION, "")));
+	let _ = heard(&remote);
+
+	let s1 = synced(&mut daemon, &v1, 1, 7, epoch, None);
+	let s2 = synced(&mut daemon, &v2, 2, 7, epoch, None);
+	let s_old = synced(&mut daemon, &old, 3, 7, epoch, None);
+	let _ = synced(&mut daemon, &remote, 5, 7, epoch, None);
+	assert!(
+		s1.iter()
+			.any(|r| matches!(r, Reply::Synced { pane: 7, holder: Some(0), .. }))
+	);
+	assert!(
+		s2.iter()
+			.any(|r| matches!(r, Reply::Synced { pane: 7, holder: Some(0), .. }))
+	);
+	assert!(
+		s_old
+			.iter()
+			.any(|r| matches!(r, Reply::Synced { pane: 7, holder: None, .. }))
+	);
+
+	// Viewer 1 claims sizing at 130x51: both level-99 windows hear PaneResized,
+	// a metered remote viewer hears PaneResized followed by PaneReceipt, and
+	// the level-98 viewer hears neither.
+	daemon.note(Note::Request(1, Request::Resize {
+		pane:   7,
+		cols:   130,
+		rows:   51,
+		width:  1040,
+		height: 867,
+	}));
+	for rx in [&v1, &v2] {
+		let replies = heard(rx);
+		assert!(
+			replies.iter().any(|r| matches!(r, Reply::PaneResized {
+				pane:   7,
+				cols:   130,
+				rows:   51,
+				holder: 1,
+			})),
+			"expected PaneResized(130x51, holder=1): {replies:?}"
+		);
+	}
+	let remote_replies: Vec<_> = received(&remote).collect();
+	assert!(
+		matches!(&remote_replies[..], [
+			Reply::PaneResized { pane: 7, cols: 130, rows: 51, holder: 1 },
+			Reply::PaneReceipt { pane: 7, bytes },
+		] if *bytes > 0),
+		"metered remote viewer must pair PaneResized with PaneReceipt: {remote_replies:?}"
+	);
+	if let [_, Reply::PaneReceipt { bytes, .. }] = &remote_replies[..] {
+		daemon.note(Note::Request(5, Request::PaneCredit { pane: 7, bytes: *bytes }));
+	}
+	daemon.note(Note::Gone(5));
+	assert!(
+		!heard(&old)
+			.iter()
+			.any(|r| matches!(r, Reply::PaneResized { .. })),
+		"pre-99 viewer must not receive PaneResized"
+	);
+
+	// Passive viewer 2 reports its 135x46 layout box: daemon caches it without
+	// resizing the PTY or emitting PaneResized.
+	daemon.note(Note::Request(2, Request::Resize {
+		pane:   7,
+		cols:   135,
+		rows:   46,
+		width:  1080,
+		height: 782,
+	}));
+	assert_eq!(
+		(daemon.panes[&7].term.screen().cols(), daemon.panes[&7].term.screen().rows()),
+		(130, 51)
+	);
+	assert!(heard(&v1).is_empty());
+	assert!(heard(&v2).is_empty());
+
+	// Output at 130x51 arrives, then viewer 2 focuses and claims 135x46.
+	// Pre-resize output precedes PaneResized; replay across the resize is
+	// invalidated.
+	written(&mut daemon, 7, b"\x1b[?1049h\x1b[51;1Hbottom");
+	let seq_before = daemon.panes[&7].seq;
+	daemon.note(Note::Request(2, Request::Focus));
+	written(&mut daemon, 7, b"\x1b[46;1Hnew-bottom");
+	assert!(
+		daemon.panes[&7].sent.since(seq_before).is_none(),
+		"resize must invalidate replay across the geometry boundary"
+	);
+	for rx in [&v1, &v2] {
+		let replies = heard(rx);
+		let out_before = replies
+			.iter()
+			.position(|r| matches!(r, Reply::Output { pane: 7, seq, .. } if *seq == seq_before));
+		let resized_at = replies.iter().position(|r| {
+			matches!(r, Reply::PaneResized { pane: 7, cols: 135, rows: 46, holder: 2 })
+		});
+		let out_after = replies
+			.iter()
+			.position(|r| matches!(r, Reply::Output { pane: 7, seq, .. } if *seq > seq_before));
+		assert!(
+			out_before.is_some()
+				&& resized_at.is_some()
+				&& out_after.is_some()
+				&& out_before < resized_at
+				&& resized_at < out_after,
+			"expected Output(before) < PaneResized(135x46, holder=2) < Output(after): {replies:?}"
+		);
+	}
+
+	// Same-size handoff: viewer 1 also reports 135x46 and focuses; both viewers
+	// still hear the new holder even though (cols, rows) did not change.
+	daemon.note(Note::Request(1, Request::Resize {
+		pane:   7,
+		cols:   135,
+		rows:   46,
+		width:  1080,
+		height: 782,
+	}));
+	let _ = heard(&v1);
+	let _ = heard(&v2);
+	daemon.note(Note::Request(1, Request::Focus));
+	for rx in [&v1, &v2] {
+		let replies = heard(rx);
+		assert!(
+			replies.iter().any(|r| matches!(r, Reply::PaneResized {
+				pane:   7,
+				cols:   135,
+				rows:   46,
+				holder: 1,
+			})),
+			"same-size focus handoff must still announce new holder: {replies:?}"
+		);
+	}
+
+	// Holder leaves while remaining viewer has no queued size: announces holder
+	// = 0.
+	let v4 = hello_at(&mut daemon, 4, wire::VERSION);
+	let _ = synced(&mut daemon, &v4, 4, 7, epoch, None);
+	daemon.note(Note::Gone(2));
+	let _ = heard(&v4);
+	daemon.note(Note::Gone(1));
+	let replies = heard(&v4);
+	assert!(
+		replies.iter().any(|r| matches!(r, Reply::PaneResized {
+			pane:   7,
+			cols:   135,
+			rows:   46,
+			holder: 0,
+		})),
+		"vacated sizing must broadcast holder = 0: {replies:?}"
+	);
 }

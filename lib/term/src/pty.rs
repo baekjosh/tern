@@ -413,6 +413,13 @@ enum Output {
 	Blob(RelayedBlob),
 	Image(RelayedImage),
 	SurfaceFrame(crate::surface::Frame),
+	/// An ordered geometry change from the far end's sizing holder, applied at
+	/// this exact point in the byte stream so old- and new-size output never
+	/// mixes on the mirror screen.
+	Resize {
+		cols: u16,
+		rows: u16,
+	},
 }
 
 impl Inbox {
@@ -531,6 +538,13 @@ impl Inbox {
 	/// reference is parsed.
 	pub fn push_image(&self, image: RelayedImage) {
 		self.enqueue(Output::Image(image));
+	}
+
+	/// Queues an ordered resize from the far end at this point in the output
+	/// stream: earlier bytes parse at the previous grid size, and bytes after
+	/// it parse at `cols`×`rows`.
+	pub fn push_resize(&self, cols: u16, rows: u16) {
+		self.enqueue(Output::Resize { cols, rows });
 	}
 
 	/// Whether [`Terminal::parse_in_background`] owns delivery wakes for

@@ -2295,3 +2295,95 @@ fn command_blocks_keep_the_toolbar_of_a_command_whose_prompt_is_above_the_view()
 		assert!(!grid.has_command(CommandPart::Line), "off");
 	});
 }
+
+/// A passive alternate-screen mirror taller than its viewport scrolls its
+/// bottom rows into view through `view.scroll`; pointer hit-testing must
+/// resolve those displayed rows rather than ignoring the scroll offset.
+#[test]
+fn scrolled_alt_screen_pointer_hits_displayed_rows() {
+	<stencil_effects::Effects as stencil_ui::Plugin>::register();
+	<stencil_kit::Kit as stencil_ui::Plugin>::register();
+	let mut doc = Document::new();
+	doc.add_compiled(&SHEET);
+	// 46 rows at 17 px each = 782 px viewport height; screen has 51 rows.
+	let view_h = 46.0 * 17.0;
+	doc.set_viewport(1200.0, view_h, 1.0);
+	let body = doc.body();
+	let mut screen = stencil_term::Screen::new(130, 51);
+	screen.feed(b"\x1b[?1049h\x1b[1;1Htop-row\x1b[51;1Hbottom-status");
+	let term = Rc::new(RefCell::new(Terminal::remote(screen, Silent, &stencil_term::Inbox::new())));
+	let handle = GridHandle::mount(&mut doc, body, term);
+	doc.set_style(handle.root(), format!("width:1200px;height:{view_h}px"));
+	handle.with_grid(&mut doc, |grid, doc| {
+		grid.set_options(doc, Options { padding: Vec2::ZERO, ..Options::default() });
+		grid.adopt_cell(doc, Cell(Metrics { font: 13, w: 8.0, h: 17.0, advance: 8.0 }));
+	});
+	for _ in 0..2 {
+		handle.with(&mut doc, |grid, doc, term| grid.draw(doc, term.expect("a terminal")));
+		doc.update(0.0);
+	}
+	handle.with(&mut doc, |grid, doc, term| {
+		let term = term.expect("a terminal");
+		let origin = doc.rect_now(grid.drawn.rows_el).raw();
+		let ((top_row, _), _) = grid
+			.cell_at(doc, term, origin.x + 4.0, origin.y + 8.0)
+			.expect("top visual row");
+		let ((bottom_row, _), _) = grid
+			.cell_at(doc, term, origin.x + 4.0, origin.y + 45.0 * 17.0 + 8.0)
+			.expect("bottom visual row");
+		assert_eq!(top_row, 5, "rows 0..5 scrolled above the 46-row viewport");
+		assert_eq!(bottom_row, 50, "bottom visual row shows row 50, not 45");
+	});
+}
+
+/// Passive fitting measures desired columns/rows and requests a redraw when
+/// the box height changes (even with no surface blocks or scrollbar), without
+/// scheduling a terminal resize.
+#[test]
+fn fit_passive_measures_desired_size_and_redraws_on_box_change() {
+	<stencil_effects::Effects as stencil_ui::Plugin>::register();
+	<stencil_kit::Kit as stencil_ui::Plugin>::register();
+	let mut doc = Document::new();
+	doc.add_compiled(&SHEET);
+	doc.set_viewport(1200.0, 900.0, 1.0);
+	let body = doc.body();
+	let screen = stencil_term::Screen::new(130, 51);
+	let term = Rc::new(RefCell::new(Terminal::remote(screen, Silent, &stencil_term::Inbox::new())));
+	let handle = GridHandle::mount(&mut doc, body, term.clone());
+	doc.set_style(handle.root(), "--tv-px:0px;--tv-py:0px;width:800px;height:680px");
+	doc.update(0.0);
+	let (fit1, desired1) = handle
+		.with_grid(&mut doc, |grid, doc| {
+			grid.set_options(doc, Options { padding: Vec2::ZERO, ..Options::default() });
+			let font = grid.sizing.font;
+			grid.adopt_cell(doc, Cell(Metrics { font, w: 8.0, h: 17.0, advance: 8.0 }));
+			grid.sizing.face = Some(Face::of(&doc.node(grid.drawn.rows_el).style().computed));
+			grid.sizing.font_cascade = doc.fonts.cascade_generation();
+			grid.sizing.size = Some(gfx::Size { w: 800.0, h: 680.0 });
+			grid.fit_passive(doc)
+		})
+		.expect("mounted");
+	assert!(fit1.resize.is_none());
+	assert!(fit1.draw, "initial box height change forces a draw");
+	assert_eq!(desired1, Some((100, 40, 800, 680)));
+	assert_eq!((term.borrow().screen().cols(), term.borrow().screen().rows()), (130, 51));
+
+	// Second call at the same box height draws nothing; shrinking box height
+	// forces a redraw so passive clipping/tail-scroll updates.
+	let (fit2, desired2) = handle
+		.with_grid(&mut doc, |grid, doc| grid.fit_passive(doc))
+		.expect("mounted");
+	assert!(!fit2.draw);
+	assert_eq!(desired2, Some((100, 40, 800, 680)));
+
+	let (fit3, desired3) = handle
+		.with_grid(&mut doc, |grid, doc| {
+			grid.sizing.size = Some(gfx::Size { w: 800.0, h: 510.0 });
+			grid.fit_passive(doc)
+		})
+		.expect("mounted");
+	assert!(fit3.resize.is_none());
+	assert!(fit3.draw, "height shrink without blocks/scrollbar still triggers redraw");
+	assert_eq!(desired3, Some((100, 30, 800, 510)));
+	assert_eq!((term.borrow().screen().cols(), term.borrow().screen().rows()), (130, 51));
+}

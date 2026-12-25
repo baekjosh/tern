@@ -924,9 +924,10 @@ impl Daemon {
 	/// size if any and updating the pane's live surface checkout word.
 	pub(super) fn claim_pane_size(&mut self, from: u64, pane: u64) {
 		let size = self.clients.get(&from).and_then(|c| c.view.size(pane));
-		self.windows.sizing.insert(pane, from);
-		if let Some(size) = size {
-			self.resize_pane(pane, size);
+		let prev = self.windows.sizing.insert(pane, from);
+		let resized = size.is_some_and(|size| self.resize_pane(pane, size));
+		if !resized && prev != Some(from) {
+			self.tell_pane_resized(pane);
 		}
 		self.tell_checkout(pane);
 	}
@@ -1058,6 +1059,8 @@ impl Daemon {
 				.map(|(&conn, _)| conn);
 			if let Some(next) = next {
 				self.claim_pane_size(next, pane);
+			} else {
+				self.tell_pane_resized(pane);
 			}
 		}
 	}

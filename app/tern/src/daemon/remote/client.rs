@@ -2911,6 +2911,7 @@ mod tests {
 			gone,
 			generation: 0,
 			child_pid: None,
+			holder: None,
 		};
 		let page = |pane| Reply::History {
 			pane,
