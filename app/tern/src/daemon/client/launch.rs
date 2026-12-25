@@ -4,15 +4,16 @@ use super::*;
 
 /// Whether the daemon on `socket` was gone within `wait`: its lock is free
 /// ([`transport::released`]) and its socket stopped accepting connections.
-/// A daemon may stop answering before it has saved its state; one started
-/// before it lets go of the lock finds the socket taken and exits. The
-/// lock is asked first: a daemon saving its state may still accept, and
-/// each connection made to see whether it does is a window it takes and
-/// detaches while it stops.
+/// Check the lock first to avoid probing a daemon still saving its state,
+/// then again after a failed connection: another daemon may have taken
+/// the lock in [`transport::bind`] but not started listening yet.
 pub(in crate::daemon) fn gone_within(socket: &Path, wait: Duration) -> bool {
 	let deadline = Instant::now() + wait;
 	while Instant::now() < deadline {
-		if transport::released(socket) && transport::connect(socket).is_err() {
+		if transport::released(socket)
+			&& transport::connect(socket).is_err()
+			&& transport::released(socket)
+		{
 			return true;
 		}
 		thread::sleep(Duration::from_millis(10));

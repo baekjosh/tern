@@ -314,25 +314,19 @@ fn a_hello_nobody_takes_is_silent() {
 fn waiting_for_a_stopping_daemon_connects_to_nothing_while_it_holds_its_lock() {
 	let dir = tempfile::tempdir().expect("tmp");
 	let socket = super::super::private_socket(dir.path());
-	let (claim, listener) = transport::bind(&socket)
-		.expect("listens")
-		.expect("private socket");
-	let mut listener = listener.into_async().expect("registers");
-	let accepted = Arc::new(AtomicUsize::new(0));
-	let io = stencil_os::io(stencil_thread::Qos::User);
-	let accepting = io.spawn({
-		let accepted = Arc::clone(&accepted);
-		async move {
-			while let Ok(Some(_)) = listener.accept().await {
-				accepted.fetch_add(1, Ordering::Relaxed);
-			}
-		}
-	});
-	assert!(!gone_within(&socket, Duration::from_millis(80)), "it holds its lock");
-	assert_eq!(accepted.load(Ordering::Relaxed), 0, "nothing connected to it");
-	drop(claim);
-	io.block_on(accepting)
-		.expect("the accept task ends with the claim");
+	let lock = std::fs::File::create(transport::lock_path(&socket)).expect("lock file");
+	lock.try_lock().expect("claims the socket");
+	let wait = Duration::from_millis(20);
+	assert!(!gone_within(&socket, wait), "claimed but not listening yet");
+
+	let listener = std::os::unix::net::UnixListener::bind(&socket).expect("listens");
+	listener.set_nonblocking(true).expect("nonblocking");
+	assert!(!gone_within(&socket, wait), "it holds its lock");
+	let error = listener.accept().expect_err("nothing connected to it");
+	assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+
+	drop(listener);
+	drop(lock);
 	assert!(gone_within(&socket, Duration::from_secs(1)), "the lock and the socket are free");
 }
 
