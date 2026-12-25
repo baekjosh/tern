@@ -257,6 +257,15 @@ pub trait Link: Send {
 	/// alternate screen to the new size: cells it cut come back only as the
 	/// program repaints or the far end sends its screen again.
 	fn refitted(&mut self) {}
+	/// Resizes the program's pseudoterminal to `cols`×`rows` cells covering
+	/// `width`×`height` pixels, noting atomically when this mirror `refitted`
+	/// the alternate screen to the new size.
+	fn resize_refitted(&mut self, cols: u16, rows: u16, width: u16, height: u16, refitted: bool) {
+		if refitted {
+			self.refitted();
+		}
+		self.resize(cols, rows, width, height);
+	}
 	/// Pastes `text` and the clipboard's other `flavors` into the program
 	/// ([`Terminal::paste`] there): the far end's screen answers a paste
 	/// event's follow-up read, so it must hold the data.
@@ -1664,10 +1673,7 @@ impl Terminal {
 				#[cfg(native)]
 				Backend::Pty(local) => local.resize(cols, rows, pixels.0, pixels.1),
 				Backend::Remote { link, .. } => {
-					if refits {
-						link.refitted();
-					}
-					link.resize(cols, rows, pixels.0, pixels.1);
+					link.resize_refitted(cols, rows, pixels.0, pixels.1, refits);
 				},
 			}
 			self.respond(Screen::send_inband_resize);
@@ -1868,10 +1874,7 @@ impl Terminal {
 			#[cfg(native)]
 			Backend::Pty(local) => local.resize(cols, rows, pixels.0, pixels.1),
 			Backend::Remote { link, .. } => {
-				if refits {
-					link.refitted();
-				}
-				link.resize(cols, rows, pixels.0, pixels.1);
+				link.resize_refitted(cols, rows, pixels.0, pixels.1, refits);
 			},
 		}
 		self.respond(Screen::send_inband_resize);

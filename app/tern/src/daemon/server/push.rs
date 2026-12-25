@@ -281,8 +281,13 @@ impl Daemon {
 	/// Client `from`'s app came to the front or left it
 	/// ([`Request::Presence`]).
 	pub(super) fn presence(&mut self, from: u64, active: bool) {
-		if let Some(client) = self.clients.get_mut(&from) {
+		let went_away = self.clients.get_mut(&from).is_some_and(|client| {
+			let was = client.away;
 			client.away = !active;
+			!active && !was
+		});
+		if went_away {
+			self.sizes_left(from);
 		}
 	}
 

@@ -1902,7 +1902,7 @@ impl Link {
 					let layout = welcome.layout.unwrap_or_else(|| String::from("{}"));
 					state.push(Update::Layout { json: layout, revision: 0 });
 					if state.focused() {
-						state.claim_sizes();
+						state.resend_sizes();
 					}
 					state.reconnected();
 					timing.log("remote client reconnected");

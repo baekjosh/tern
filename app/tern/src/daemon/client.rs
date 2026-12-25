@@ -1742,6 +1742,9 @@ impl Client {
 		self.shared.schedule(|panes, out| {
 			panes.pull.prioritize(order, shown, false, out);
 		});
+		if self.shared.focused() {
+			self.shared.flush_unsent_shown(false);
+		}
 	}
 
 	/// The view scrolled to the top of pane `pane`'s scrollback: its next
@@ -1906,12 +1909,12 @@ impl Client {
 	}
 
 	/// Resizes pane `pane` to `cols`×`rows` over a `width`×`height` pixel
-	/// grid (0: unknown); the daemon ignores it while another client's
-	/// sizes apply (it has focus).
+	/// grid (0: unknown); while unfocused the size is cached for the next
+	/// focus claim instead of sent immediately.
 	pub fn resize(&self, pane: u64, cols: u16, rows: u16, width: u16, height: u16) {
 		self
 			.shared
-			.send(&Request::Resize { pane, cols, rows, width, height });
+			.resize_pane(pane, cols, rows, width, height, false);
 	}
 
 	/// Keeps pane `pane` after its program exits (its screen and status stay
@@ -3007,22 +3010,38 @@ impl Client {
 		self.shared.send(&Request::Scrollback { lines });
 	}
 
-	/// The window gained or lost focus; gaining it makes its sizes apply.
+	/// The window gained or lost focus; gaining it makes its shown panes'
+	/// sizes apply.
 	pub fn focus(&self, focused: bool) {
+		let _ = self.focus_host(focused);
+	}
+
+	/// Updates focus and returns whether gaining focus sent [`Request::Focus`]
+	/// and claimed shown pane sizes.
+	pub(crate) fn focus_host(&self, focused: bool) -> bool {
 		let was = self.shared.meta.focused.swap(focused, Ordering::Relaxed);
 		if focused && !was {
 			self.shared.claim_sizes();
+			true
+		} else {
+			false
 		}
 	}
 
-	/// The user typed or pressed in this focused window: its sizes apply
-	/// again, which the daemon gives the programs from the sizes it last
-	/// sent (another window, or a phone, may have taken them while this
-	/// one kept its focus). Nothing for a window without focus, whose next
-	/// [`Self::focus`] claims them.
+	/// Updates this connection's local focus state without sending
+	/// [`Request::Focus`].
+	pub(crate) fn set_focused(&self, focused: bool) {
+		self.shared.set_focused(focused);
+	}
+
+	/// The user typed or pressed in this focused window: its shown panes'
+	/// sizes apply again, which the daemon gives the programs from the sizes
+	/// it last sent (another window, or a phone, may have taken them while
+	/// this one kept its focus). Nothing for a window without focus, whose
+	/// next [`Self::focus`] claims them.
 	pub fn acted(&self) {
 		if self.shared.focused() {
-			self.shared.send(&Request::Focus);
+			self.shared.acted();
 		}
 	}
 

@@ -270,6 +270,9 @@ pub(super) struct PaneState {
 	pub(super) child_pid:       Option<u32>,
 	/// The last size it asked for: cols, rows, pixel width and height.
 	pub(super) size:            Option<(u16, u16, u16, u16)>,
+	/// `size` changed while unfocused and has not been sent in
+	/// [`Request::Resize`] yet.
+	pub(super) unsent:          bool,
 	/// The columns and rows the daemon has for it, as far as this window
 	/// knows: its last screen's, or the last this window told it.
 	pub(super) told:            Option<(u16, u16)>,
@@ -1625,31 +1628,107 @@ impl Shared {
 		self.send(&offer.request());
 	}
 
-	/// Tells the daemon this window is focused and resends its sizes, which
-	/// then apply (on focus, and after a reconnect). Mirrors that strayed
-	/// from the daemon's screen meanwhile are synced afresh.
-	pub(in crate::daemon) fn claim_sizes(&self) {
-		self.send(&Request::Focus);
+	/// Sends [`Request::Resize`] for shown panes matching `only_unsent` /
+	/// `resend_mismatched`, updating `told`/`strayed` when `applied`, and
+	/// refreshes any strayed shown mirror whose size matches the daemon's.
+	fn flush_shown(&self, applied: bool, only_unsent: bool, resend_mismatched: bool) {
 		let mut stale = Vec::new();
-		let sizes: Vec<_> = self
-			.panes
-			.lock()
-			.map
-			.iter_mut()
-			.filter_map(|(&pane, state)| {
-				let size = state.size?;
-				if state.sized(size.0, size.1, true) {
-					stale.push(pane);
-				}
-				Some((pane, size))
-			})
-			.collect();
+		let sizes: Vec<_> = {
+			let mut panes = self.panes.lock();
+			let Panes { map, pull, .. } = &mut *panes;
+			map.iter_mut()
+				.filter(|(pane, _)| pull.is_shown(**pane))
+				.filter_map(|(&pane, state)| {
+					let size = state.size?;
+					let send = if only_unsent {
+						std::mem::take(&mut state.unsent)
+							|| (resend_mismatched
+								&& state.told.is_some_and(|told| told != (size.0, size.1)))
+					} else {
+						if applied {
+							state.unsent = false;
+						}
+						true
+					};
+					if state.sized(size.0, size.1, applied && send) {
+						stale.push(pane);
+					}
+					send.then_some((pane, size))
+				})
+				.collect()
+		};
 		for (pane, (cols, rows, width, height)) in sizes {
 			self.send(&Request::Resize { pane, cols, rows, width, height });
 		}
 		if !stale.is_empty() {
 			self.schedule(|panes, out| panes.pull.refresh(&stale, out));
 		}
+	}
+
+	/// Tells the daemon this window is focused and resends its shown panes'
+	/// sizes, which then apply. Mirrors that strayed from the daemon's screen
+	/// meanwhile are synced afresh.
+	pub(in crate::daemon) fn claim_sizes(&self) {
+		self.send(&Request::Focus);
+		self.flush_shown(true, false, false);
+	}
+
+	/// Re-sends this window's shown panes' sizes after a reconnect without
+	/// claiming focus from another window.
+	#[cfg(native)]
+	pub(in crate::daemon) fn resend_sizes(&self) {
+		self.flush_shown(false, false, false);
+	}
+
+	/// Sends [`Request::Resize`] for shown panes whose size changed while
+	/// unfocused and refreshes any strayed shown mirrors at the daemon's size.
+	pub(in crate::daemon) fn flush_unsent_shown(&self, resend_mismatched: bool) {
+		self.flush_shown(true, true, resend_mismatched);
+	}
+
+	/// Tells the daemon the user acted in this focused window, sending any
+	/// unsent or mismatched shown pane sizes and refreshing strayed shown
+	/// mirrors.
+	pub(in crate::daemon) fn acted(&self) {
+		self.send(&Request::Focus);
+		self.flush_shown(true, true, true);
+	}
+
+	/// Records `pane`'s mirror size and optional alternate-screen refit
+	/// atomically, sending [`Request::Resize`] only while focused and
+	/// scheduling a refresh if a strayed mirror returned to the daemon's size.
+	pub(in crate::daemon) fn resize_pane(
+		&self,
+		pane: u64,
+		cols: u16,
+		rows: u16,
+		width: u16,
+		height: u16,
+		refitted: bool,
+	) {
+		let focused = self.focused();
+		let stale = {
+			let mut panes = self.panes.lock();
+			let state = panes.map.entry(pane).or_default();
+			if refitted {
+				state.strayed = true;
+			}
+			state.size = Some((cols, rows, width, height));
+			state.unsent = !focused;
+			state.sized(cols, rows, focused)
+		};
+		if focused {
+			self.send(&Request::Resize { pane, cols, rows, width, height });
+		}
+		if stale {
+			self.schedule(|panes, out| panes.pull.refresh(&[pane], out));
+		}
+	}
+
+	/// Updates this connection's local focus state without sending
+	/// [`Request::Focus`] (used when attaching a host connection).
+	pub(in crate::daemon) fn set_focused(&self, focused: bool) {
+		self.meta.focused.store(focused, Ordering::Relaxed);
 	}
 
 	/// Whether the window has focus.
@@ -1720,23 +1799,15 @@ impl Link for PaneLink {
 	}
 
 	fn resize(&mut self, cols: u16, rows: u16, width: u16, height: u16) {
-		let focused = self.shared.focused();
-		let stale = {
-			let mut panes = self.shared.panes.lock();
-			let state = panes.map.entry(self.pane).or_default();
-			state.size = Some((cols, rows, width, height));
-			state.sized(cols, rows, focused)
-		};
-		if focused {
-			self
-				.shared
-				.send(&Request::Resize { pane: self.pane, cols, rows, width, height });
-		}
-		if stale {
-			self
-				.shared
-				.schedule(|panes, out| panes.pull.refresh(&[self.pane], out));
-		}
+		self
+			.shared
+			.resize_pane(self.pane, cols, rows, width, height, false);
+	}
+
+	fn resize_refitted(&mut self, cols: u16, rows: u16, width: u16, height: u16, refitted: bool) {
+		self
+			.shared
+			.resize_pane(self.pane, cols, rows, width, height, refitted);
 	}
 
 	fn paste(&mut self, text: &str, flavors: Vec<(String, Vec<u8>)>) {
