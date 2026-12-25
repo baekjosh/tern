@@ -8112,3 +8112,127 @@ fn an_older_window_hears_a_large_ui_entry_failed() {
 		assert_eq!(old.plugins[1].ui.len(), 1);
 	}
 }
+
+#[test]
+fn a_resize_defers_cold_scrollback_reflow_and_preserves_capture_and_paging() {
+	let (_wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	fed_pane(&mut daemon, 7, "");
+	let text = (0..1500).fold(String::new(), |mut s, n| {
+		let _ =
+			std::fmt::Write::write_fmt(&mut s, format_args!("line {n:04} {}\r\n", "x".repeat(40)));
+		s
+	});
+	written(&mut daemon, 7, text.as_bytes());
+	let expected = {
+		let mut eager = stencil_term::Screen::new(20, 4);
+		eager.feed(text.as_bytes());
+		eager.resize(12, 4);
+		eager.capture(stencil_term::CaptureFormat::Text, stencil_term::Capture {
+			scrollback: true,
+			surfaces:   false,
+		})
+	};
+	daemon.resize_pane(7, (12, 4, 0, 0));
+	assert!(
+		daemon.panes[&7].term.has_deferred_reflow(),
+		"cold scrollback reflow must be deferred off the synchronous resize path"
+	);
+	let window = welcomed(&mut daemon, 1);
+	daemon.note(Note::Request(1, Request::Capture {
+		id:         1,
+		pane:       7,
+		format:     stencil_term::CaptureFormat::Text,
+		scrollback: true,
+		surfaces:   false,
+	}));
+	let captured = heard(&window)
+		.into_iter()
+		.find_map(|r| match r {
+			Reply::Capture { id: 1, text } => Some(text),
+			_ => None,
+		})
+		.expect("capture reply");
+	assert_eq!(
+		captured, expected,
+		"scrollback capture settles deferred reflow without losing lines"
+	);
+	assert!(!daemon.panes[&7].term.has_deferred_reflow());
+}
+
+#[cfg(unix)]
+#[test]
+fn queued_pane_output_never_starves_hello_in_daemon_wait() {
+	let run = tempfile::tempdir().expect("run dir");
+	let (wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(&run.path().join("daemon.sock"), Store::new(None), notes);
+	let first = welcomed(&mut daemon, 1);
+	let script = "stty raw -echo; head -c 524288 /dev/zero | tr '\\0' x; exec cat";
+	let spawn = Spawn {
+		pane:      7,
+		cwd:       run.path().to_string_lossy().into_owned(),
+		program:   String::from("/bin/sh"),
+		args:      ["-c", script].map(String::from).to_vec(),
+		cols:      80,
+		rows:      24,
+		theme:     None,
+		keep_open: false,
+		prompt:    None,
+		plugin:    None,
+		limits:    None,
+		reopens:   None,
+	};
+	daemon.note(Note::Request(1, Request::Spawn(spawn)));
+	heard(&first);
+	let deadline = Instant::now() + Duration::from_secs(10);
+	while Instant::now() < deadline {
+		let _ = wakeup.rx.recv_timeout(Duration::from_millis(20));
+		if daemon.panes[&7].term.output_pending() {
+			thread::sleep(Duration::from_millis(100));
+			break;
+		}
+	}
+	assert!(daemon.panes[&7].term.output_pending(), "pane should have queued output");
+	while wakeup.rx.try_recv().is_ok() {}
+	drain(&wakeup.poke);
+
+	let (tx, rx) = Budget::default().channel();
+	assert!(daemon.notes.send(Note::Pane(7)));
+	assert!(daemon.notes.send(Note::Joined(2, tx, None)));
+	assert!(daemon.notes.send(Note::Request(2, Request::Hello {
+		version:  wire::VERSION,
+		identity: None,
+		kind:     ClientKind::Cli,
+		window:   String::new(),
+		fresh:    false,
+		every:    false,
+	})));
+	assert!(daemon.wait(&wakeup, 50));
+
+	assert!(
+		heard(&rx)
+			.iter()
+			.any(|r| matches!(r, Reply::Welcome { .. })),
+		"incoming Hello must be answered promptly"
+	);
+	assert_eq!(
+		daemon.panes[&7].seq, 0,
+		"wait() must defer queued Note::Pane parsing rather than blocking control notes inline"
+	);
+	// With a control note waiting, a turn still parses one bounded chunk
+	// (progress), then yields to the note before taking more.
+	let (tx3, rx3) = Budget::default().channel();
+	assert!(daemon.notes.send(Note::Joined(3, tx3, None)));
+	daemon.pump_pending_panes(&wakeup);
+	assert_eq!(daemon.panes[&7].seq, 1, "one bounded slice before yielding");
+	assert!(daemon.wait(&wakeup, 0));
+	assert!(daemon.clients.contains_key(&3));
+	drop(rx3);
+	for _ in 0..64 {
+		if daemon.backlog.panes.is_empty() {
+			break;
+		}
+		daemon.pump_pending_panes(&wakeup);
+	}
+	assert!(daemon.backlog.panes.is_empty(), "the queued burst drains over later turns");
+}

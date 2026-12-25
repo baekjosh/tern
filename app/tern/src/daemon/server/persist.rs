@@ -211,7 +211,10 @@ impl Daemon {
 			.panes
 			.iter_mut()
 			.filter(|(_, p)| {
-				p.shadow.is_none() && p.cc.is_none() && ((pane_due && p.state_dirty) || !p.persisted)
+				p.shadow.is_none()
+					&& p.cc.is_none()
+					&& ((pane_due && p.state_dirty) || !p.persisted)
+					&& !p.term.has_deferred_reflow()
 			})
 			.map(|(&pane, p)| {
 				p.state_dirty = false;
@@ -235,6 +238,14 @@ impl Daemon {
 			retire,
 		));
 		self.saves.saved(now, pane_due);
+		if pane_due
+			&& self
+				.panes
+				.values()
+				.any(|p| p.shadow.is_none() && p.cc.is_none() && p.state_dirty)
+		{
+			self.saves.dirty = true;
+		}
 	}
 
 	/// What the state file keeps now, for the caller to save: the
@@ -246,6 +257,7 @@ impl Daemon {
 	/// replaces the one saved before, which would restore them.
 	pub(super) fn state(&mut self) -> Option<State> {
 		if !self.windows.layouts.is_empty() {
+			self.settle_all_reflows();
 			self.saves.hold();
 			let mut kept = self.snapshot(state::PANE_HISTORY_CAP);
 			// A pane waiting for its folder is kept as it was.
