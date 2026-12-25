@@ -61,6 +61,7 @@ impl Screen {
 				*row = row.wrapping_add_signed(delta);
 			}
 			self.selection = SelectionState::None;
+			self.sync_held_offset();
 		}
 		self.renumber(0);
 		self.trim_history();
@@ -114,12 +115,6 @@ impl Screen {
 	/// unpacking or rewrapping scrollback when `cols == self.cols`.
 	pub(super) fn resize_inner(&mut self, cols: usize, rows: usize) {
 		self.touch();
-		// A held synchronized update goes on holding: its frozen frame is
-		// fitted to the new size, so renderers keep drawing the frame the
-		// update began on. Ending the update here
-		// would leak the half-drawn frame the program has in flight; it ends
-		// with the update instead (ESU or the embedder's timeout).
-		self.fit_held(cols, rows);
 		let old_cols = self.cols;
 		let main_active = !self.alt_screen();
 		// kitty measures the lines below the cursor before the resize for
@@ -390,6 +385,11 @@ impl Screen {
 				*row = line;
 			}
 		}
+		// A held synchronized update goes on holding: fit its frozen frame now
+		// that `self.scroll.pushed` reflects the resize, so renderers keep
+		// drawing the frame the update began on rather than leaking the
+		// half-drawn one the program has in flight.
+		self.fit_held(cols, rows);
 		self.ahead_resized();
 	}
 

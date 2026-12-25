@@ -14,8 +14,14 @@ use crate::cell::{Color, Line};
 /// draws over it.
 #[derive(Debug)]
 pub(super) struct Frozen {
-	/// The frame's [`Shown::version`], one no screen state had before.
+	/// Identifies this held update for [`Screen::held_frame`], constant across
+	/// resizes so fitting the frame does not reset `SYNC_TIMEOUT`.
+	id:             u64,
+	/// The frame's [`Shown::version`], bumped whenever the held frame changes
+	/// so equal values always read equal runs.
 	version:        u64,
+	/// Whether the held frame came from the alternate screen.
+	alt_screen:     bool,
 	/// What it draws.
 	frame:          Frame,
 	/// The absolute line number of the first row.
@@ -62,11 +68,12 @@ impl Screen {
 		Shown { screen: self, frozen: self.vt.frozen.as_ref().filter(|_| self.scroll.offset == 0) }
 	}
 
-	/// The held synchronized update's [`Shown::version`], new for every
-	/// update, or `None` when none holds: how [`crate::Terminal::pump`] tells
-	/// an update that just began from the one it is timing.
+	/// Identifies the held synchronized update, new for every update (and
+	/// stable across resizes while it holds), or `None` when none holds: how
+	/// [`crate::Terminal::pump`] tells an update that just began from the one
+	/// it is timing.
 	pub(crate) fn held_frame(&self) -> Option<u64> {
-		self.vt.frozen.as_ref().map(|frozen| frozen.version)
+		self.vt.frozen.as_ref().map(|frozen| frozen.id)
 	}
 
 	/// Begins (BSU) or ends (ESU) a synchronized update. Beginning one
@@ -91,11 +98,12 @@ impl Screen {
 		self.set_synchronized(false);
 	}
 
-	/// Fits a held frame to a resize: its rows take the new size as the
-	/// alternate screen's do (truncate/pad, the cursor clamped), so renderers
-	/// go on drawing the frame the update began on rather than leaking the
-	/// half-drawn one the program has in flight. Nothing when no update holds:
-	/// the update still ends on its own (ESU or [`crate::pty::SYNC_TIMEOUT`]).
+	/// Fits a held frame to a resize so renderers go on drawing the frame the
+	/// update began on rather than leaking the half-drawn one the program has
+	/// in flight. Main-screen shrinks drop overflowing top rows (keeping the
+	/// bottom content and shifting the cursor up); alternate-screen shrinks
+	/// truncate from the bottom. Nothing when no update holds: the update still
+	/// ends on its own (ESU or [`crate::pty::SYNC_TIMEOUT`]).
 	pub(super) fn fit_held(&mut self, cols: usize, rows: usize) {
 		let Some(frozen) = self.vt.frozen.as_mut() else {
 			return;
@@ -104,13 +112,36 @@ impl Screen {
 		for line in &mut frame.lines {
 			line.fit(cols);
 		}
+		let drop = if !frozen.alt_screen && rows < frame.lines.len() {
+			crate::reflow::content_rows(frame.lines.iter()).saturating_sub(rows)
+		} else {
+			0
+		};
+		if drop > 0 {
+			frame.lines.drain(..drop);
+		}
 		frame
 			.lines
 			.resize_with(rows, || Line::blank(cols, Color::Default));
 		let last = |n: usize| u16::try_from(n.saturating_sub(1)).unwrap_or(u16::MAX);
+		let drop_u16 = u16::try_from(drop).unwrap_or(u16::MAX);
 		frame.cursor = frame
 			.cursor
-			.map(|(row, col)| (row.min(last(rows)), col.min(last(cols))));
+			.map(|(row, col)| (row.saturating_sub(drop_u16).min(last(rows)), col.min(last(cols))));
+		frozen.first = self.scroll.pushed;
+		frozen.selection = None;
+		frozen.version = NEXT_VERSION.fetch_add(1, Ordering::Relaxed);
+	}
+
+	/// Re-aligns a held frame's absolute row base and version after deferred
+	/// scrollback reflow shifts [`Screen::lines_pushed`].
+	pub(super) fn sync_held_offset(&mut self) {
+		let Some(frozen) = self.vt.frozen.as_mut() else {
+			return;
+		};
+		frozen.first = self.scroll.pushed;
+		frozen.selection = None;
+		frozen.version = NEXT_VERSION.fetch_add(1, Ordering::Relaxed);
 	}
 
 	/// Freezes what renderers draw as the live screen is now.
@@ -128,8 +159,11 @@ impl Screen {
 	/// Holds `frame` as what renderers draw, under the live screen's
 	/// selection and marker; a snapshot restores the frame it carried so.
 	pub(super) fn hold(&mut self, frame: Frame) {
+		let version = NEXT_VERSION.fetch_add(1, Ordering::Relaxed);
 		self.vt.frozen = Some(Frozen {
-			version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed),
+			id: version,
+			version,
+			alt_screen: self.alt_screen(),
 			frame,
 			first: self.scroll.pushed,
 			selection: self.selection.range(),
@@ -399,5 +433,86 @@ mod tests {
 		inbox.push(frame(2).as_bytes());
 		assert!(term.pump(), "another update began on another finished frame");
 		assert_eq!(text(term.screen().shown(), 0), "frame 2");
+	}
+
+	#[test]
+	fn resizing_a_held_update_updates_version_abs_row_and_keeps_bottom_content() {
+		let mut s = Screen::with_config(10, 4, crate::Config {
+			scrollback_lines: 20,
+			..crate::Config::default()
+		});
+		s.feed(b"r0\r\nr1\r\nr2\r\nr3");
+		s.select((0, 0), (0, 1));
+		s.feed(b"\x1b[?2026h\r\npartial");
+		let held_id = s.held_frame();
+		let version_before = s.shown().version();
+		let stamp_before = s.shown().row_stamp(0);
+		assert!(s.shown().runs(0)[0].selected);
+		assert_eq!(s.shown().cursor(), Some((3, 2)));
+
+		s.resize(10, 2);
+		assert!(s.synchronized(), "resizing keeps the update held");
+		assert_eq!(s.held_frame(), held_id, "resizing keeps the same update id");
+		assert_ne!(s.shown().version(), version_before, "shown version moves with refit");
+		assert_ne!(s.shown().row_stamp(0), stamp_before);
+		assert_eq!(
+			[text(s.shown(), 0), text(s.shown(), 1)],
+			["r2", "r3"],
+			"main-screen shrink spills top rows instead of chopping bottom content"
+		);
+		assert_eq!(s.shown().cursor(), Some((1, 2)), "cursor shifts up with spilled rows");
+		assert_eq!(s.shown().abs_row(0), s.lines_pushed(), "abs_row tracks resized scrollback");
+		assert!(s.shown().runs(0).iter().all(|run| !run.selected), "resize drops held selection");
+
+		// A width-only change also bumps the shown version.
+		let mut s = Screen::new(10, 2);
+		s.feed(b"abcdefghij\x1b[?2026h\rlive");
+		let wide_version = s.shown().version();
+		let wide_id = s.held_frame();
+		s.resize(5, 2);
+		assert_eq!(s.held_frame(), wide_id);
+		assert_ne!(s.shown().version(), wide_version);
+		assert_eq!(text(s.shown(), 0), "abcde");
+	}
+
+	#[test]
+	fn resizing_a_held_update_truncates_trailing_blanks_and_alt_screen_from_bottom() {
+		let mut s = Screen::new(10, 4);
+		s.feed(b"top\r\nnext\x1b[?2026h\r\nlive");
+		s.resize(10, 2);
+		assert_eq!([text(s.shown(), 0), text(s.shown(), 1)], ["top", "next"]);
+		assert_eq!(s.shown().cursor(), Some((1, 4)));
+
+		let mut s = Screen::new(10, 4);
+		s.feed(b"\x1b[?1049ha\r\nb\r\nc\r\nd\x1b[?2026h\x1b[Hlive");
+		let version_before = s.shown().version();
+		s.resize(10, 2);
+		assert_ne!(s.shown().version(), version_before);
+		assert_eq!([text(s.shown(), 0), text(s.shown(), 1)], ["a", "b"]);
+		assert_eq!(s.shown().cursor(), Some((1, 1)));
+	}
+
+	#[test]
+	fn settling_deferred_reflow_keeps_held_abs_row_aligned() {
+		let mut s = Screen::with_config(40, 6, crate::Config {
+			scrollback_lines: 2000,
+			..crate::Config::default()
+		});
+		for i in 0..600 {
+			s.feed(format!("line {i:04} {}\r\n", "x".repeat(50)).as_bytes());
+		}
+		s.feed(b"\x1b[?2026hpartial");
+		let held_id = s.held_frame();
+		s.resize_interactive(20, 6);
+		assert!(s.has_deferred_reflow());
+		let interactive_version = s.shown().version();
+		let interactive_pushed = s.lines_pushed();
+		assert_eq!(s.shown().abs_row(0), interactive_pushed);
+		s.settle_reflow();
+		assert!(!s.has_deferred_reflow());
+		assert_ne!(s.lines_pushed(), interactive_pushed);
+		assert_eq!(s.held_frame(), held_id);
+		assert_eq!(s.shown().abs_row(0), s.lines_pushed());
+		assert_ne!(s.shown().version(), interactive_version);
 	}
 }
