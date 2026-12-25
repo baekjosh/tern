@@ -16,13 +16,12 @@
 //! 4. builds the login environment ([`login_env`]) and from it the socket the
 //!    user's daemon uses ([`crate::daemon::socket_path_in`]);
 //! 5. connects there if the daemon runs — and has one of an older packaged
-//!    build become this one in place, every program running on
-//!    ([`upgrade_outdated`]: after `tern remote update` restarted the service,
-//!    each user's daemon follows as their first window reconnects) — else
-//!    starts `tern daemon` as the user — new session, `setlogin` (macOS), the
-//!    user's groups ([`groups`]), gid, uid, home, the login environment, no
-//!    descriptor but its standard three ([`close_inherited`]) — and waits for
-//!    it;
+//!    build become this one, every program running on ([`upgrade_outdated`]:
+//!    after `tern remote update` restarted the service, each user's daemon
+//!    follows as their first window reconnects) — else starts `tern daemon` as
+//!    the user — new session, `setlogin` (macOS), the user's groups
+//!    ([`groups`]), gid, uid, home, the login environment, no descriptor but
+//!    its standard three ([`close_inherited`]) — and waits for it;
 //! 6. prints `ready SOCKET` (or `error MESSAGE`) and waits for end of input,
 //!    then marks the `utmpx` record dead and closes the PAM session.
 //!
@@ -43,7 +42,7 @@ use stencil_os::user::{Account, Env};
 
 use super::{access::Pam, pam, utmp};
 use crate::daemon::{
-	client::{Client, Welcome, upgrades_in_place},
+	client::{Client, Welcome, hands_on, upgrades_in_place},
 	identity::{IDENTITY_ENV, Identity},
 	wire::{self, ClientKind, Handover},
 };
@@ -171,9 +170,10 @@ pub(super) fn connect_owned(socket: &Path, uid: libc::uid_t) -> io::Result<UnixS
 }
 
 /// Has the user's running daemon, reached on `daemon`, become this build
-/// when it is an [`outdated`] one, every program running on; failures leave
-/// it as it is (logged). A helper whose own executable an install already
-/// replaced leaves it too: the service that started it is the stale one.
+/// ([`become_build`]) when it is an [`outdated`] one, every program running
+/// on; failures leave it as it is (logged). A helper whose own executable an
+/// install already replaced leaves it too: the service that started it is
+/// the stale one.
 pub(super) fn upgrade_outdated(daemon: UnixStream) {
 	let _span = tracing::debug_span!("remote_login_upgrade").entered();
 	let Some(commit) = crate::commit() else {
@@ -191,12 +191,43 @@ pub(super) fn upgrade_outdated(daemon: UnixStream) {
 		},
 	};
 	if outdated(&welcome, commit) {
-		match client.upgrade(&exe, Handover::InPlace) {
-			Ok(()) => tracing::info!("session daemon upgraded in place"),
-			Err(error) => tracing::warn!(error = %error, "session daemon did not upgrade in place"),
-		}
+		become_build(welcome.version, |handover| client.upgrade(&exe, handover));
 	}
 	client.detach();
+}
+
+/// Has a daemon of protocol level `version` become this build through
+/// `upgrade` ([`Client::upgrade`]), every program running on; failures leave
+/// it as it is (logged).
+///
+/// On macOS a daemon that [`hands_on`] passes them to a new daemon process
+/// ([`Handover::Successor`]): one that became the build in place would keep
+/// its launch-time code identity, which macOS privacy holds against the
+/// programs it starts from then on. When it answers why it cannot, as
+/// before that level and elsewhere, it becomes the build in place
+/// ([`Handover::InPlace`]). One that did not answer in time may still be
+/// handing itself on: it is asked nothing more.
+///
+/// `Client::keep_programs` does not serve here: it asks launchd about the
+/// caller's own agent and socket, root's in the system service's helper.
+fn become_build(version: u32, mut upgrade: impl FnMut(Handover) -> io::Result<()>) {
+	if cfg!(target_os = "macos") && hands_on(version) {
+		match upgrade(Handover::Successor) {
+			Ok(()) => {
+				tracing::info!("session daemon handed itself on");
+				return;
+			},
+			Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+				tracing::warn!(error = %error, "session daemon may still be handing itself on");
+				return;
+			},
+			Err(error) => tracing::warn!(error = %error, "session daemon did not hand itself on"),
+		}
+	}
+	match upgrade(Handover::InPlace) {
+		Ok(()) => tracing::info!("session daemon upgraded in place"),
+		Err(error) => tracing::warn!(error = %error, "session daemon did not upgrade in place"),
+	}
 }
 
 /// Whether a running daemon that said `welcome` is to become this build
@@ -485,8 +516,13 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 mod tests {
 	use std::path::PathBuf;
 
+	use bytes::Bytes;
+
 	use super::*;
-	use crate::daemon::identity::{Hop, Method};
+	use crate::daemon::{
+		identity::{Hop, Method},
+		wire::{Reply, Request},
+	};
 
 	/// A made-up account.
 	fn account() -> Account {
@@ -615,6 +651,103 @@ mod tests {
 		assert!(!outdated(&welcome(None, wire::VERSION), "new"), "a development build");
 		assert!(!outdated(&welcome(Some("old"), wire::HANDOFF - 1), "new"), "cannot hand over");
 		assert!(!outdated(&welcome(Some("newer"), wire::VERSION + 1), "new"), "a newer protocol");
+	}
+
+	/// What a made-up daemon does when asked to hand itself on.
+	#[derive(Clone, Copy, PartialEq, Eq)]
+	enum HandOn {
+		/// Hangs up, as one that did.
+		Done,
+		/// Answers why it cannot.
+		Refused,
+	}
+
+	/// The handovers a made-up daemon of protocol level `version` is asked
+	/// for, over a real connection, as [`become_build`] has it become this
+	/// build: asked to hand itself on it does as `hand_on` says, asked to
+	/// become the build in place it hangs up.
+	fn handovers(version: u32, hand_on: HandOn) -> Vec<Handover> {
+		let (ours, mut theirs) = UnixStream::pair().expect("pair");
+		let daemon = stencil_thread::Builder::new("test-daemon", stencil_thread::Qos::User)
+			.spawn(move || {
+				wire::read_frame(&mut theirs).expect("the hello");
+				let welcome = Reply::Welcome {
+					ids: 0,
+					layout: None,
+					panes: 0,
+					identity: Identity::local(),
+					conn: 1,
+					build: Some(String::from("old")),
+					version,
+					plugins: None,
+					window: Some(String::new()),
+					room: None,
+				};
+				wire::write_frame(&mut theirs, &welcome.frame().expect("encodes")).expect("welcomes");
+				let mut asked = Vec::new();
+				while let Ok(frame) = wire::read_frame(&mut theirs) {
+					let Ok(Request::Upgrade { id, handover, .. }) = Request::decode(Bytes::from(frame))
+					else {
+						continue;
+					};
+					asked.push(handover);
+					if handover != Handover::Successor || hand_on == HandOn::Done {
+						break;
+					}
+					let refusal =
+						Reply::Error { id, error: String::from("cannot start the new daemon") };
+					wire::write_frame(&mut theirs, &refusal.frame().expect("encodes")).expect("refuses");
+				}
+				asked
+			})
+			.expect("spawn");
+		let (client, welcome) =
+			Client::over(ours, ClientKind::Window, UPGRADE_KEY).expect("the helper attaches");
+		become_build(welcome.version, |handover| client.upgrade(Path::new("/tern"), handover));
+		client.detach();
+		daemon.join().expect("the daemon")
+	}
+
+	/// On macOS a daemon that hands its programs on is asked to, and once it
+	/// did nothing more is asked of it.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_macos_daemon_hands_itself_on_instead_of_upgrading_in_place() {
+		assert_eq!(handovers(wire::SUCCESSOR, HandOn::Done), [Handover::Successor]);
+	}
+
+	/// One that answers why it cannot hand itself on becomes the build in
+	/// place.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_macos_daemon_refusing_to_hand_itself_on_upgrades_in_place() {
+		assert_eq!(handovers(wire::VERSION, HandOn::Refused), [
+			Handover::Successor,
+			Handover::InPlace
+		]);
+	}
+
+	/// One that did not answer in time ([`Client::upgrade`]'s error then)
+	/// may still be handing itself on: it is not asked to become the build
+	/// in place meanwhile.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_macos_daemon_slow_to_hand_itself_on_is_asked_nothing_more() {
+		let mut asked = Vec::new();
+		become_build(wire::VERSION, |handover| {
+			asked.push(handover);
+			Err(io::ErrorKind::TimedOut.into())
+		});
+		assert_eq!(asked, [Handover::Successor]);
+	}
+
+	/// A daemon from before handing on, and off macOS every daemon, becomes
+	/// the build in place.
+	#[test]
+	fn other_daemons_upgrade_in_place() {
+		assert_eq!(handovers(wire::SUCCESSOR - 1, HandOn::Done), [Handover::InPlace]);
+		#[cfg(not(target_os = "macos"))]
+		assert_eq!(handovers(wire::VERSION, HandOn::Done), [Handover::InPlace]);
 	}
 
 	#[test]

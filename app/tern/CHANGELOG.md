@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### macOS
+
+- Updating a Mac host (Settings › Hosts, `tern remote update HOST`) could leave its session daemon needing a restart before new programs could open Documents and other folders
+
 ## 1.0.4
 
 ### Added
