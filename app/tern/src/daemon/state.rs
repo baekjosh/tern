@@ -1159,18 +1159,20 @@ pub(super) fn restartable(line: &str) -> bool {
 /// where a pipe has no directory, `<pipe name>.state` in the state
 /// directory).
 pub(super) fn path(socket: &Path) -> Option<PathBuf> {
-	let unset = |key: &str| {
-		(key != super::SOCKET_ENV)
-			.then(|| std::env::var_os(key))
-			.flatten()
-	};
+	path_in(socket, Env::current())
+}
+
+/// [`path`] for a daemon that runs in `env` (another user's login
+/// environment, when the system service looks before it starts theirs).
+pub(super) fn path_in(socket: &Path, env: Env<'_>) -> Option<PathBuf> {
+	let unset = |key: &str| (key != super::SOCKET_ENV).then(|| env.var(key)).flatten();
 	let own = super::socket_path_in(Env::new(&unset));
 	if own.as_deref() == Some(socket) {
-		return state_dir().map(|dir| dir.join(FILE));
+		return state_dir_in(env).map(|dir| dir.join(FILE));
 	}
 	if cfg!(windows) {
 		let pipe = socket.file_name()?.to_string_lossy();
-		return state_dir().map(|dir| dir.join(format!("{pipe}.state")));
+		return state_dir_in(env).map(|dir| dir.join(format!("{pipe}.state")));
 	}
 	let mut name = socket.as_os_str().to_owned();
 	name.push(".state");
@@ -1184,7 +1186,11 @@ pub(super) fn path(socket: &Path) -> Option<PathBuf> {
 /// for Tern ([`Env::state_dir`]; it stays on this machine, unlike roaming
 /// settings on Windows).
 pub fn state_dir() -> Option<PathBuf> {
-	let env = Env::current();
+	state_dir_in(Env::current())
+}
+
+/// [`state_dir`] for `env`.
+fn state_dir_in(env: Env<'_>) -> Option<PathBuf> {
 	if env.path(crate::settings::CONFIG_DIR_ENV).is_some() {
 		return crate::settings::config_dir_in(env);
 	}
@@ -1205,6 +1211,11 @@ pub fn window_journals() -> Option<PathBuf> {
 /// ([`path`], [`marker_beside`]).
 pub(super) fn held_marker(socket: &Path) -> Option<PathBuf> {
 	path(socket).map(|state| marker_beside(&state))
+}
+
+/// [`held_marker`] for a daemon that runs in `env` ([`path_in`]).
+pub(super) fn held_marker_in(socket: &Path, env: Env<'_>) -> Option<PathBuf> {
+	path_in(socket, env).map(|state| marker_beside(&state))
 }
 
 /// Where the daemon on `socket` leaves its handoff while it upgrades in
@@ -1245,9 +1256,10 @@ pub(super) fn hold(marker: &Path) -> io::Result<()> {
 	write(marker, now.to_string().as_bytes())
 }
 
-/// Whether the held marker `marker` is there.
+/// Whether the held marker `marker` is there: the file itself, not what a
+/// link in its place names (the system service looks as root).
 pub(super) fn is_held(marker: &Path) -> bool {
-	marker.exists()
+	std::fs::symlink_metadata(marker).is_ok()
 }
 
 /// Removes the held marker `marker`, if it is there.

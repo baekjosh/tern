@@ -929,9 +929,23 @@ pub fn release() {
 /// it; `None` when they are not, and one may start.
 #[cfg(desktop)]
 pub(crate) fn held_refusal(socket: &std::path::Path, host: &str) -> Option<String> {
-	held_on(socket).then(|| {
-		format!("Sessions on {host} were stopped there. Open Tern on it to start them again.")
-	})
+	held_refusal_in(socket, host, Env::current())
+}
+
+/// [`held_refusal`] for a daemon that would run in `env`: the system
+/// service asks as root with the login environment of the account it
+/// serves, whose state directory its own environment does not name.
+#[cfg(desktop)]
+pub(crate) fn held_refusal_in(
+	socket: &std::path::Path,
+	host: &str,
+	env: Env<'_>,
+) -> Option<String> {
+	state::held_marker_in(socket, env)
+		.is_some_and(|marker| is_held(&marker))
+		.then(|| {
+			format!("Sessions on {host} were stopped there. Open Tern on it to start them again.")
+		})
 }
 
 /// A browser automation error answer ([module docs](self#browser-automation)):

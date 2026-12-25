@@ -18,11 +18,12 @@
 //! 5. connects there if the daemon runs — and has one of an older packaged
 //!    build become this one in place, every program running on
 //!    ([`upgrade_outdated`]: after `tern remote update` restarted the service,
-//!    each user's daemon follows as their first window reconnects) — else
-//!    starts `tern daemon` as the user — new session, `setlogin` (macOS), the
-//!    user's groups ([`groups`]), gid, uid, home, the login environment, no
-//!    descriptor but its standard three ([`close_inherited`]) — and waits for
-//!    it;
+//!    each user's daemon follows as their first window reconnects) — else,
+//!    unless the user stopped their sessions at the machine (the client hears
+//!    so: `daemon::held_refusal_in`), starts `tern daemon` as the user — new
+//!    session, `setlogin` (macOS), the user's groups ([`groups`]), gid, uid,
+//!    home, the login environment, no descriptor but its standard three
+//!    ([`close_inherited`]) — and waits for it;
 //! 6. prints `ready SOCKET` (or `error MESSAGE`) and waits for end of input,
 //!    then marks the `utmpx` record dead and closes the PAM session.
 //!
@@ -454,6 +455,17 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	if let Ok(daemon) = connect_owned(&socket, account.uid) {
 		upgrade_outdated(daemon);
 	} else {
+		// Asked in the login environment: this helper's own is root's, whose
+		// state directory is not the account's. Root only looks whether the
+		// marker is there, so one planted in the account's directories
+		// refuses that account's daemon and nothing else.
+		if let Some(why) = crate::daemon::held_refusal_in(
+			&socket,
+			&crate::daemon::identity::hostname(),
+			Env::new(&lookup),
+		) {
+			return fail(&why);
+		}
 		if let Err(error) = start_daemon_as(&account, groups, &env, &socket) {
 			return fail(&stencil_i18n::tr!(
 				"daemon.remote_login.start_session",
@@ -486,7 +498,14 @@ mod tests {
 	use std::path::PathBuf;
 
 	use super::*;
-	use crate::daemon::identity::{Hop, Method};
+	use crate::{
+		daemon::{
+			SOCKET_ENV, held_refusal, held_refusal_in,
+			identity::{Hop, Method},
+			socket_path_in, state,
+		},
+		settings::CONFIG_DIR_ENV,
+	};
 
 	/// A made-up account.
 	fn account() -> Account {
@@ -496,6 +515,26 @@ mod tests {
 			gid:   20,
 			home:  PathBuf::from("/Users/alice"),
 			shell: Some(PathBuf::from("/bin/zsh")),
+		}
+	}
+
+	/// The login environment of an account whose home is `home`, with what
+	/// `pam` set.
+	fn env_at(home: &Path, pam: &[(&str, &Path)]) -> Vec<(String, String)> {
+		let account = Account { home: home.to_path_buf(), ..account() };
+		let pam: Vec<_> = pam
+			.iter()
+			.map(|(key, path)| ((*key).to_owned(), path.display().to_string()))
+			.collect();
+		login_env(&account, &pam, &Identity::local(), |_| None)
+	}
+
+	/// Reads the login environment `env`.
+	fn reader(env: &[(String, String)]) -> impl Fn(&str) -> Option<OsString> {
+		|key| {
+			env.iter()
+				.find(|(k, _)| k == key)
+				.map(|(_, v)| OsString::from(v))
 		}
 	}
 
@@ -626,5 +665,65 @@ mod tests {
 		assert!(connect_owned(&path, me).is_ok());
 		let other = connect_owned(&path, me + 1).expect_err("someone else's");
 		assert_eq!(other.kind(), io::ErrorKind::PermissionDenied);
+	}
+
+	/// The account's marker is in its own state directory, which this
+	/// process's environment does not name.
+	#[test]
+	fn no_daemon_starts_for_an_account_whose_sessions_are_held() {
+		let home = tempfile::tempdir().expect("tmp");
+		let env = env_at(home.path(), &[]);
+		let lookup = reader(&env);
+		let env = Env::new(&lookup);
+		let socket = socket_path_in(env).expect("a socket");
+		assert_eq!(held_refusal_in(&socket, "desk", env), None, "one may start");
+		let marker = env
+			.state_dir("Tern")
+			.expect("a state directory")
+			.join("held");
+		assert!(marker.starts_with(home.path()), "{}", marker.display());
+		state::hold(&marker).expect("writes");
+		assert!(held_refusal_in(&socket, "desk", env).is_some_and(|why| why.contains("desk")));
+		assert!(state::is_held(&marker), "asking leaves the marker");
+	}
+
+	/// This process's environment keeps the marker of a socket that is not
+	/// its own beside that socket.
+	#[test]
+	fn a_marker_in_the_services_own_environment_holds_no_account() {
+		let home = tempfile::tempdir().expect("tmp");
+		let env = env_at(home.path(), &[]);
+		let lookup = reader(&env);
+		let env = Env::new(&lookup);
+		let socket = socket_path_in(env).expect("a socket");
+		let own = state::held_marker(&socket).expect("a marker");
+		assert!(own.starts_with(home.path()), "{}", own.display());
+		state::hold(&own).expect("writes");
+		assert!(held_refusal(&socket, "desk").is_some(), "held as this process sees it");
+		assert_eq!(held_refusal_in(&socket, "desk", env), None, "not as the account does");
+	}
+
+	#[test]
+	fn relocated_settings_and_sockets_keep_their_marker_beside_them() {
+		let home = tempfile::tempdir().expect("tmp");
+		let config = home.path().join("config");
+		let env = env_at(home.path(), &[(CONFIG_DIR_ENV, &config)]);
+		let lookup = reader(&env);
+		let env = Env::new(&lookup);
+		let socket = socket_path_in(env).expect("a socket");
+		assert_eq!(socket, config.join("daemon.sock"));
+		assert_eq!(held_refusal_in(&socket, "desk", env), None);
+		state::hold(&config.join("held")).expect("writes");
+		assert!(held_refusal_in(&socket, "desk", env).is_some());
+
+		// A daemon on a socket of its own is not held with the account's.
+		let side = home.path().join("side.sock");
+		let env = env_at(home.path(), &[(CONFIG_DIR_ENV, &config), (SOCKET_ENV, &side)]);
+		let lookup = reader(&env);
+		let env = Env::new(&lookup);
+		assert_eq!(socket_path_in(env), Some(side.clone()));
+		assert_eq!(held_refusal_in(&side, "desk", env), None, "one marker per socket");
+		state::hold(&home.path().join("side.sock.held")).expect("writes");
+		assert!(held_refusal_in(&side, "desk", env).is_some());
 	}
 }
