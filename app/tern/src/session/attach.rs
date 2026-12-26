@@ -4366,7 +4366,7 @@ impl stencil_term::Link for Asleep {
 		}
 	}
 
-	fn resize(&mut self, cols: u16, rows: u16, width: u16, height: u16) {
+	fn resize(&mut self, cols: u16, rows: u16, width: u16, height: u16, _: stencil_term::MirrorFit) {
 		self.client.resize(self.pane, cols, rows, width, height);
 	}
 

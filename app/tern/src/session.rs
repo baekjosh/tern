@@ -179,6 +179,11 @@ pub struct Session {
 	/// User input arrived in this turn; flushed to the active pane's host by
 	/// [`Self::flush_focus`] after deferred tab or host switches settle.
 	pending_acted:         bool,
+	/// Tagged pane (including its host), tab and visible panes at the last
+	/// focus flush. Only a session change can change a tab's visible panes.
+	flushed_focus:         (Option<u64>, Option<u64>),
+	flushed_version:       u64,
+	flushed_shown:         Vec<u64>,
 	/// The window draws a split tab one pane at a time, the focused one, as
 	/// a zoom would (the phone shell; `view::stage::sync` says so): what
 	/// [`Self::drawn`] counts as in sight.
@@ -744,6 +749,9 @@ impl Session {
 			window_focused: true,
 			window_shown: true,
 			pending_acted: false,
+			flushed_focus: (None, None),
+			flushed_version: 0,
+			flushed_shown: Vec::new(),
 			solo: false,
 			looks: Looks {
 				theme: stencil_term::Theme::default(),
@@ -2350,7 +2358,10 @@ impl Session {
 	/// [`Self::active_host`] is focused while the window is focused and on
 	/// screen. Returns whether the active host transitioned to focused and
 	/// claimed shown pane sizes.
-	pub(super) fn sync_host_focus(&self) -> bool {
+	pub(super) fn sync_host_focus(&mut self) -> bool {
+		self.flushed_focus = (self.focus_id(), self.tab().map(|t| t.id));
+		self.flushed_version = self.version;
+		self.flushed_shown = self.visible();
 		let active = (self.window_focused && self.window_shown)
 			.then(|| self.active_host())
 			.flatten();
@@ -2426,14 +2437,24 @@ impl Session {
 	/// `Request::Focus`.
 	pub fn flush_focus(&mut self) {
 		let acted = std::mem::take(&mut self.pending_acted);
-		if self.window_focused && self.window_shown {
-			self.sync_shown();
+		if !self.window_focused || !self.window_shown {
+			return;
 		}
-		let claimed = self.sync_host_focus();
+		let focus = (self.focus_id(), self.tab().map(|t| t.id));
+		let changed = self.flushed_focus != focus
+			|| (self.flushed_version != self.version && self.flushed_shown != self.visible());
+		self.flushed_version = self.version;
+		if !changed && !acted {
+			return;
+		}
+		let claimed = if changed {
+			self.sync_shown();
+			self.sync_host_focus()
+		} else {
+			false
+		};
 		if acted
 			&& !claimed
-			&& self.window_focused
-			&& self.window_shown
 			&& let Some(host) = self.active_host()
 			&& let Some(client) = self.host(host).and_then(|h| h.link.client())
 		{

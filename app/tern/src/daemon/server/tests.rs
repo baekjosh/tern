@@ -4609,8 +4609,6 @@ struct Quiet;
 impl stencil_term::Link for Quiet {
 	fn write(&mut self, _: &[u8]) {}
 
-	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
-
 	fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
 
 	fn exit_status(&mut self) -> Option<i32> {
@@ -4680,8 +4678,6 @@ impl stencil_term::Link for Typed {
 	fn write(&mut self, bytes: &[u8]) {
 		let _ = self.0.send(bytes.to_vec());
 	}
-
-	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
 
 	fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
 
@@ -5715,8 +5711,16 @@ fn a_structure_naming_another_keys_pane_takes_it_with_its_screen() {
 	daemon.note(Note::Request(1, Request::Layout(String::from(r#"{"panes":[]}"#))));
 	assert!(heard(&taker).is_empty());
 	assert!(listed(heard(&giver)).is_empty());
+	// The receiving window can show and size the pane before its layout arrives.
+	let resize = |cols| Request::Resize { pane: 7, cols, rows: 4, width: 0, height: 0 };
+	daemon.request(1, resize(40));
+	daemon.request(2, Request::Shown { panes: vec![7, 8] });
+	daemon.request(2, Request::Focus);
+	daemon.request(2, resize(80));
+	assert_eq!(daemon.panes[&7].term.screen().cols(), 40);
 	let taking = String::from(r#"{"panes":[{"id":8},{"id":7}]}"#);
 	daemon.note(Note::Request(2, Request::Layout(taking)));
+	assert_eq!(daemon.panes[&7].term.screen().cols(), 80);
 	assert_eq!(listed(heard(&taker)), [vec![7, 8]]);
 	assert_eq!(listed(heard(&giver)), [Vec::<u64>::new()]);
 	let replies = synced(&mut daemon, &taker, 2, 7, epoch, None);
@@ -8250,6 +8254,14 @@ fn close_window_and_phone_away_release_sizing_to_best_remaining_viewer() {
 	assert_eq!(cols(&daemon), 135);
 	assert_eq!(daemon.windows.sizing.get(&7), Some(&1));
 
+	// iOS restores window focus before it reports the active app phase.
+	daemon.request(4, Request::Focus);
+	resize(&mut daemon, 4, 64, 32);
+	assert_eq!(cols(&daemon), 135);
+	daemon.request(4, Request::Presence { active: true });
+	assert_eq!(cols(&daemon), 64);
+	daemon.request(4, Request::Presence { active: false });
+
 	// Remote claims pane 7, then closes its window while the socket is still
 	// open: focus clears and sizing immediately returns to the local window.
 	daemon.request(2, Request::Focus);
@@ -8264,6 +8276,45 @@ fn close_window_and_phone_away_release_sizing_to_best_remaining_viewer() {
 	resize(&mut daemon, 2, 90, 25);
 	assert_eq!(daemon.windows.focused, None);
 	assert_eq!(cols(&daemon), 135);
+}
+
+#[cfg(desktop)]
+#[test]
+fn showing_a_hidden_pane_after_reconnect_replaces_another_windows_size() {
+	use crate::daemon::client::{Client, Recorder, Shared};
+
+	let (_wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	fed_pane(&mut daemon, 7, "");
+	let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	let desktop = Client::from_shared(Arc::clone(&shared));
+	let deliver = |daemon: &mut Daemon, id| {
+		for request in sent.lock().drain(..) {
+			daemon.request(id, request);
+		}
+	};
+	let _old = welcomed(&mut daemon, 1);
+	shared.welcomed(1, wire::VERSION, None);
+	desktop.prioritize_layout(&[7], 1);
+	desktop.resize(7, 120, 40, 0, 0);
+	desktop.prioritize_layout(&[7], 0);
+	deliver(&mut daemon, 1);
+	daemon.note(Note::Gone(1));
+	shared.end_pending("lost");
+	let _new = welcomed(&mut daemon, 2);
+	shared.welcomed(2, wire::VERSION, None);
+	shared.resend_sizes();
+	deliver(&mut daemon, 2);
+
+	let _phone = welcomed(&mut daemon, 3);
+	daemon.request(3, Request::Focus);
+	daemon.request(3, Request::Resize { pane: 7, cols: 60, rows: 24, width: 0, height: 0 });
+	assert_eq!(daemon.panes[&7].term.screen().cols(), 60);
+	desktop.prioritize_layout(&[7], 1);
+	desktop.acted();
+	deliver(&mut daemon, 2);
+	assert_eq!(daemon.panes[&7].term.screen().cols(), 120);
 }
 
 #[test]
