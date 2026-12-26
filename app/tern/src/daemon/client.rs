@@ -42,8 +42,8 @@ use stencil_os::user::Env;
 use stencil_platform::AgentError;
 use stencil_screen::{Mirror, proto as screen};
 use stencil_term::{
-	CaptureFormat, Config, Inbox, Link, Mods, MouseAction, MouseButton, PromptConfig, RelayedBlob,
-	RelayedImage, Screen, Sight, Terminal,
+	CaptureFormat, Config, Inbox, Link, MirrorFit, Mods, MouseAction, MouseButton, PromptConfig,
+	RelayedBlob, RelayedImage, Screen, Sight, Terminal,
 };
 
 #[cfg(unix)]
@@ -105,7 +105,7 @@ pub use profile_session::ProfileSession;
 pub use screen_session::ScreenSession;
 use screen_session::Shown;
 pub(super) use shared::Shared;
-use shared::{Delivery, Offer, PaneLink, Pending};
+use shared::{Delivery, FlushShown, Offer, PaneLink, Pending};
 pub(super) use socket::*;
 pub use sqlite_session::SqliteSession;
 use sqlite_session::SqliteTrack;
@@ -1744,7 +1744,7 @@ impl Client {
 			panes.pull.prioritize(order, shown, false, out);
 		});
 		if self.shared.focused() {
-			self.shared.flush_unsent_shown(false);
+			self.shared.flush_shown(FlushShown::Unsent);
 		}
 	}
 
@@ -1915,7 +1915,7 @@ impl Client {
 	pub fn resize(&self, pane: u64, cols: u16, rows: u16, width: u16, height: u16) {
 		self
 			.shared
-			.resize_pane(pane, cols, rows, width, height, false);
+			.resize_pane(pane, cols, rows, width, height, MirrorFit::Intact);
 	}
 
 	/// Whether this window currently drives pane `pane`'s grid size.
@@ -3079,7 +3079,7 @@ impl Client {
 	pub(crate) fn focus_host(&self, focused: bool) -> bool {
 		let was = self.shared.meta.focused.swap(focused, Ordering::Relaxed);
 		if focused && !was {
-			self.shared.claim_sizes();
+			self.shared.flush_shown(FlushShown::Claim);
 			true
 		} else {
 			false
@@ -3099,7 +3099,7 @@ impl Client {
 	/// next [`Self::focus`] claims them.
 	pub fn acted(&self) {
 		if self.shared.focused() {
-			self.shared.acted();
+			self.shared.flush_shown(FlushShown::Acted);
 		}
 	}
 
@@ -3530,7 +3530,7 @@ fn client_nonce() -> u128 {
 
 /// Keeps what a client would send (tests).
 #[cfg(all(test, desktop))]
-struct Recorder(Arc<Mutex<Vec<Request>>>);
+pub(super) struct Recorder(pub(super) Arc<Mutex<Vec<Request>>>);
 
 #[cfg(all(test, desktop))]
 impl Transport for Recorder {

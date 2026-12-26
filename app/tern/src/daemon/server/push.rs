@@ -281,12 +281,19 @@ impl Daemon {
 	/// Client `from`'s app came to the front or left it
 	/// ([`Request::Presence`]).
 	pub(super) fn presence(&mut self, from: u64, active: bool) {
-		let went_away = self.clients.get_mut(&from).is_some_and(|client| {
-			let was = client.away;
-			client.away = !active;
-			!active && !was
-		});
-		if went_away {
+		let Some(client) = self.clients.get_mut(&from) else {
+			return;
+		};
+		if client.away != active {
+			return;
+		}
+		client.away = !active;
+		if active {
+			// On iOS the window regains focus before the app becomes active.
+			if self.windows.focused == Some(from) {
+				self.take_sizes(from);
+			}
+		} else {
 			self.sizes_left(from);
 		}
 	}
@@ -1140,8 +1147,6 @@ mod tests {
 		fn write(&mut self, bytes: &[u8]) {
 			let _ = self.0.send(bytes.to_vec());
 		}
-
-		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
 
 		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
 

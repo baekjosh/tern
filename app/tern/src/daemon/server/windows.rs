@@ -1033,35 +1033,40 @@ impl Daemon {
 	/// away.
 	pub(super) fn sizes_left(&mut self, id: u64) {
 		for pane in self.windows.release_sizes(id) {
-			let Some(window) = self.panes.get(&pane).map(|p| p.window.clone()) else {
-				continue;
-			};
-			let next = self
-				.clients
-				.iter()
-				.filter(|&(&conn, c)| {
-					conn != id
-						&& c.conn.ready
-						&& c.conn.kind.is_window()
-						&& !c.key.closed
-						&& !c.is_away()
-						&& c.key.sees(&window)
-						&& c.view.size(pane).is_some()
-				})
-				.max_by_key(|&(&conn, c)| {
-					(
-						c.view.shows_pane(pane),
-						self.windows.focused == Some(conn),
-						c.conn.kind == ClientKind::Window,
-						conn,
-					)
-				})
-				.map(|(&conn, _)| conn);
-			if let Some(next) = next {
-				self.claim_pane_size(next, pane);
-			} else {
-				self.tell_pane_resized(pane);
-			}
+			self.handover_size(pane);
+		}
+	}
+
+	/// Applies the best remaining viewer's size after the holder left or
+	/// the pane moved out of its window.
+	fn handover_size(&mut self, pane: u64) {
+		let Some(p) = self.panes.get(&pane) else {
+			return;
+		};
+		let next = self
+			.clients
+			.iter()
+			.filter(|(_, c)| {
+				c.conn.ready
+					&& c.conn.kind.is_window()
+					&& !c.key.closed
+					&& !c.is_away()
+					&& c.key.sees(&p.window)
+					&& c.view.size(pane).is_some()
+			})
+			.max_by_key(|&(&conn, c)| {
+				(
+					c.view.shows_pane(pane),
+					self.windows.focused == Some(conn),
+					c.conn.kind == ClientKind::Window,
+					conn,
+				)
+			})
+			.map(|(&conn, _)| conn);
+		if let Some(next) = next {
+			self.claim_pane_size(next, pane);
+		} else {
+			self.tell_pane_resized(pane);
 		}
 	}
 
@@ -1127,6 +1132,17 @@ impl Daemon {
 			}
 		}
 		if !moved.is_empty() {
+			for &pane in &moved {
+				if let Some(holder) = self.windows.sizing.get(&pane)
+					&& !self
+						.clients
+						.get(holder)
+						.is_some_and(|c| c.key.sees(&window))
+				{
+					self.windows.sizing.remove(&pane);
+					self.handover_size(pane);
+				}
+			}
 			keys.push(window.clone());
 			self.refresh_terminal_themes();
 			self.tell_viewers();

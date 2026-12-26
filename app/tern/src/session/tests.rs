@@ -1115,8 +1115,6 @@ pub struct Played;
 impl stencil_term::Link for Played {
 	fn write(&mut self, _: &[u8]) {}
 
-	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
-
 	fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
 
 	fn exit_status(&mut self) -> Option<i32> {
@@ -1133,8 +1131,6 @@ impl stencil_term::Link for Heard {
 	fn write(&mut self, bytes: &[u8]) {
 		self.0.lock().extend_from_slice(bytes);
 	}
-
-	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
 
 	fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
 
@@ -1953,6 +1949,20 @@ fn focus_and_acted_are_scoped_to_the_active_hosts_shown_panes() {
 	s.flush_focus();
 	local_sent.lock().clear();
 	remote_sent.lock().clear();
+	s.flush_focus();
+	assert!(local_sent.lock().is_empty() && remote_sent.lock().is_empty());
+
+	// Same host, tab and focused pane, but a second pane is now shown.
+	s.split(Axis::Row);
+	let second = s.focus_id().expect("split pane");
+	s.focus(local_pane);
+	s.flush_focus();
+	assert!(
+		local_sent.lock().contains(&Request::Shown {
+			panes: vec![hosts::native(local_pane), hosts::native(second)],
+		})
+	);
+	local_sent.lock().clear();
 
 	// Acting or regaining window focus on the local tab targets only LOCAL.
 	s.acted();
