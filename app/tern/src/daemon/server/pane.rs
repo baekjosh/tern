@@ -250,6 +250,17 @@ impl Pane {
 		before != (self.term.screen().cols(), self.term.screen().rows())
 	}
 
+	/// Rewraps deferred history, invalidating replay across a renumbering.
+	pub(super) fn settle_reflow(&mut self) -> bool {
+		if !self.term.has_deferred_reflow() {
+			return false;
+		}
+		self.term.settle_reflow();
+		let generation = self.term.screen().history_generation();
+		self.sent.numbered(self.seq, generation);
+		true
+	}
+
 	/// Whether it sleeps.
 	pub(super) const fn is_hibernated(&self) -> bool {
 		matches!(self.sleep, Sleep::Hibernated(_))

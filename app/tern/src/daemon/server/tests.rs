@@ -8113,6 +8113,159 @@ fn an_older_window_hears_a_large_ui_entry_failed() {
 	}
 }
 
+#[cfg(unix)]
+#[test]
+fn queued_output_precedes_exit_even_when_the_status_is_already_known() {
+	let (wakeup, mut daemon) = profile_daemon();
+	fed_pane(&mut daemon, 7, "");
+	// An adopted status is available independently of the reader, as on
+	// Windows or when another process holds the tty open.
+	let (read, mut write) = io::pipe().unwrap();
+	let (wake, wakes) = flume::unbounded();
+	let screen = stencil_term::Screen::new(80, 24);
+	let wake = stencil_thread::Wake::Channel(wake);
+	let term = Terminal::adopt(read.into(), NO_PID, Some(23), screen, wake).unwrap();
+	let mut burst = vec![b'x'; 192 << 10];
+	burst.extend_from_slice(b"\r\nlast words");
+	io::Write::write_all(&mut write, &burst).unwrap();
+	drop(write);
+	let deadline = Instant::now() + Duration::from_secs(5);
+	while !term.output_closed() {
+		wakes.recv_deadline(deadline).expect("reader finished");
+	}
+	daemon.panes.get_mut(&7).unwrap().term = term;
+	let window = welcomed(&mut daemon, 1);
+	let epoch = daemon.epoch;
+	synced(&mut daemon, &window, 1, 7, epoch, None);
+	daemon.enqueue_pane(7);
+	assert!(daemon.notes.send(Note::Gone(2)));
+	daemon.pump_pending_panes(&wakeup);
+	assert_eq!(daemon.backlog.panes.front(), Some(&7));
+	daemon.reap();
+	let replies = heard(&window);
+	let exit = replies
+		.iter()
+		.position(|r| matches!(r, Reply::Exited { pane: 7, status: 23 }))
+		.expect("exit without another turn");
+	let output = outputs(&replies[..exit]);
+	assert!(output.iter().flat_map(|(_, bytes)| bytes).eq(&burst));
+	let text = daemon.panes[&7].term.screen().scrollback_text();
+	assert!(text.contains("last words"));
+}
+
+#[test]
+fn queued_output_is_visible_to_capture_and_pane_save() {
+	let (wakeup, mut daemon) = profile_daemon();
+	fed_pane(&mut daemon, 7, "");
+	let window = welcomed(&mut daemon, 1);
+	let mut read = |bytes: &[u8], request| {
+		daemon.panes[&7].inbox.as_ref().unwrap().push(bytes);
+		assert!(daemon.notes.send(Note::Pane(7)));
+		assert!(daemon.notes.send(Note::Request(1, request)));
+		daemon.drain_notes(&wakeup);
+		heard(&window)
+	};
+	let captured = read(b"first", Request::Capture {
+		id:         1,
+		pane:       7,
+		format:     stencil_term::CaptureFormat::Text,
+		scrollback: false,
+		surfaces:   false,
+	});
+	assert!(matches!(&captured[..], [Reply::Capture { text, .. }] if text == "first\n"));
+	let saved = read(b" last", Request::PaneSave { id: 2, pane: 7 });
+	let [Reply::PaneSaved { screen, .. }] = &saved[..] else {
+		panic!("expected a saved pane");
+	};
+	let screen = stencil_term::Screen::restore(screen, Default::default()).unwrap();
+	assert_eq!(screen.scrollback_text().trim(), "first last");
+}
+
+fn saved_text(daemon: &mut Daemon) -> String {
+	daemon.saves.store.close();
+	let saved = daemon.saves.store.load().unwrap().unwrap();
+	let pane = &saved.panes[0];
+	let mut screen = stencil_term::Screen::restore(&pane.screen, Default::default()).unwrap();
+	screen.restore_history(&pane.history).unwrap();
+	screen.scrollback_text()
+}
+
+#[test]
+fn queued_output_survives_a_stop_before_the_next_parse_turn() {
+	let dir = tempfile::tempdir().unwrap();
+	let socket = dir.path().join("daemon.sock");
+	let (claim, _listener) = transport::bind(&socket).unwrap().unwrap();
+	let (wakeup, notes) = channel().unwrap();
+	let store = Store::new(Some(dir.path().join("daemon.state")));
+	let mut daemon = Daemon::new(&socket, store, notes);
+	let _window = welcomed(&mut daemon, 1);
+	fed_pane(&mut daemon, 7, "");
+	daemon.request(1, Request::Layout(r#"{"panes":[{"id":7}]}"#.into()));
+	let inbox = daemon.panes[&7].inbox.as_ref().unwrap();
+	inbox.push(b"before stop");
+	assert!(daemon.notes.send(Note::Pane(7)));
+	assert!(daemon.notes.send(Note::Request(1, Request::Stop)));
+	assert!(matches!(daemon.run(wakeup, &claim), End::Stopped(None)));
+	let update = StateUpdate::full(daemon.state().unwrap(), Vec::new());
+	daemon.saves.store.save(update);
+	assert_eq!(saved_text(&mut daemon).trim(), "before stop");
+}
+
+fn deferred_pane(daemon: &mut Daemon, pane: u64) {
+	fed_pane(daemon, pane, "");
+	// The long line wraps at 12 columns; all 1,900 rows still fit.
+	written(daemon, pane, &b"cold scrollback\r\nmiddle\r\nend\r\n".repeat(475));
+	daemon.resize_pane(pane, (12, 4, 0, 0));
+	assert!(daemon.panes[&pane].term.has_deferred_reflow());
+}
+
+#[test]
+fn deferred_reflow_autosave_retries_or_settles_for_resume() {
+	for urgent in [false, true] {
+		let dir = tempfile::tempdir().unwrap();
+		let (_wakeup, mut daemon) = profile_daemon();
+		daemon.saves.store = Store::new(Some(dir.path().join("daemon.state")));
+		let layout = String::from(r#"{"panes":[{"id":7}]}"#);
+		daemon.windows.layouts.insert(String::new(), layout);
+		deferred_pane(&mut daemon, 7);
+		if urgent {
+			daemon.saves.saved_at = Some(Instant::now());
+			daemon.saves.resume_dirty = true;
+		} else {
+			daemon.autosave();
+			assert!(daemon.panes[&7].term.has_deferred_reflow());
+			assert!(daemon.panes[&7].state_dirty && daemon.saves.dirty);
+			assert!(!daemon.panes[&7].persisted);
+			daemon.settle_pane_reflow(7);
+			daemon.saves.saved_at = None;
+		}
+		daemon.autosave();
+		assert!(!daemon.panes[&7].term.has_deferred_reflow());
+		assert!(!daemon.panes[&7].state_dirty);
+		let expected = "cold scrollback\nmiddle\nend\n".repeat(475);
+		assert_eq!(saved_text(&mut daemon).trim_end(), expected.trim_end());
+	}
+}
+
+#[test]
+fn deferred_reflows_yield_to_notes_then_settle_one_per_turn() {
+	let (wakeup, mut daemon) = profile_daemon();
+	for id in [7, 8] {
+		deferred_pane(&mut daemon, id);
+		daemon.backlog.reflow.insert(id, Instant::now());
+	}
+	let pending = |d: &Daemon| [7, 8].map(|id| d.panes[&id].term.has_deferred_reflow());
+	assert!(daemon.notes.send(Note::Gone(1)));
+	daemon.settle_reflows(&wakeup);
+	assert_eq!(pending(&daemon), [true, true]);
+	daemon.drain_notes(&wakeup);
+	daemon.settle_reflows(&wakeup);
+	let [a, b] = pending(&daemon);
+	assert_ne!(a, b, "only one pane settled");
+	daemon.settle_reflows(&wakeup);
+	assert_eq!(pending(&daemon), [false, false]);
+}
+
 #[test]
 fn a_resize_defers_cold_scrollback_reflow_and_preserves_capture_and_paging() {
 	let (_wakeup, notes) = channel().expect("channel");

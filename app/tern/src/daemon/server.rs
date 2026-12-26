@@ -1437,16 +1437,27 @@ impl Daemon {
 		}
 	}
 
+	/// Apply earlier output wakes before reading a pane's screen. Only
+	/// reads that include history need to rewrap cold pages.
+	fn flush_pane_for_read(&mut self, pane: u64, scrollback: bool) {
+		if self.panes.get(&pane).is_none_or(|p| p.frozen().is_some()) {
+			return;
+		}
+		if let Some(index) = self.backlog.panes.iter().position(|&id| id == pane) {
+			self.backlog.panes.remove(index);
+			self.pane_wrote(pane);
+		}
+		if scrollback {
+			self.settle_pane_reflow(pane);
+		}
+	}
+
 	/// Synchronously settles any deferred cold-scrollback reflow on `pane`,
 	/// keeping its replay numbering generation aligned with the screen.
 	pub(super) fn settle_pane_reflow(&mut self, pane: u64) {
 		self.backlog.reflow.remove(&pane);
-		let Some(p) = self.panes.get_mut(&pane) else {
-			return;
-		};
-		if p.term.has_deferred_reflow() {
-			p.term.settle_reflow();
-			p.sent.numbered(p.seq, p.term.screen().history_generation());
+		if let Some(p) = self.panes.get_mut(&pane) {
+			p.settle_reflow();
 		}
 	}
 
@@ -2434,10 +2445,6 @@ impl Daemon {
 					status,
 					"pane process exited"
 				);
-				pane.exited = Some(status);
-				pane.state_dirty = true;
-				pane.open = false;
-				pane.attention.ended();
 				exits.push((id, status));
 			}
 		}
@@ -2447,19 +2454,24 @@ impl Daemon {
 		if exits.is_empty() {
 			return;
 		}
-		// A `tmux -CC` client that ended left control mode with it.
-		for &(pane, _) in &exits {
-			self.cc_end(pane);
+		for &(id, status) in &exits {
+			// Windows and a tty held open by another process can report
+			// exit with output still queued. Take that queue, not future writes.
+			self.backlog.panes.retain(|&pane| pane != id);
+			self.output(id);
+			let pane = self.panes.get_mut(&id).expect("exiting pane");
+			pane.exited = Some(status);
+			pane.state_dirty = true;
+			pane.open = false;
+			pane.attention.ended();
+			// A `tmux -CC` client that ended left control mode with it.
+			self.cc_end(id);
 		}
 		self.check_resumes();
 		self.saves.dirty = true;
 		for (pane, status) in exits {
 			self.prompts.close(pane);
-			// A recording ends with its program, what that wrote last in it.
-			if self.casts.records(pane) {
-				self.output(pane);
-				self.cast_ended(pane);
-			}
+			self.cast_ended(pane);
 			self.tell_pane(pane, &Reply::Exited { pane, status });
 			self.emit(&Event::PaneExited { pane, status });
 			self.hook(pane, Hook::Exited(status));
@@ -3087,9 +3099,7 @@ impl Daemon {
 				self.put(from, id, &path, put::Chunk { offset, bytes, done, mode });
 			},
 			Request::Capture { id, pane, format, scrollback, surfaces } => {
-				if scrollback && self.panes.get(&pane).is_some_and(|p| p.frozen().is_none()) {
-					self.settle_pane_reflow(pane);
-				}
+				self.flush_pane_for_read(pane, scrollback);
 				let what = stencil_term::Capture { scrollback, surfaces };
 				let reply = match self.panes.get(&pane) {
 					// A sleeping pane is read from its snapshot, asleep still.
@@ -3105,9 +3115,7 @@ impl Daemon {
 				self.send(from, &reply);
 			},
 			Request::PaneSave { id, pane } => {
-				if self.panes.get(&pane).is_some_and(|p| p.frozen().is_none()) {
-					self.settle_pane_reflow(pane);
-				}
+				self.flush_pane_for_read(pane, true);
 				let reply = match self.panes.get(&pane) {
 					Some(p) if p.frozen().is_some() => match self.cold_screen(pane, true, true) {
 						Ok(screen) => Reply::PaneSaved {
@@ -3633,9 +3641,7 @@ impl Daemon {
 				.filter(|(_, p)| client.key.sees(&p.window))
 			{
 				p.term.set_surface_clock(clock);
-				if p.term.has_deferred_reflow() {
-					p.term.settle_reflow();
-					p.sent.numbered(p.seq, p.term.screen().history_generation());
+				if p.settle_reflow() {
 					self.backlog.reflow.remove(&pane);
 				}
 			}
@@ -4075,13 +4081,10 @@ impl Daemon {
 		let (lines, generation) = if replayed {
 			(0, 0)
 		} else {
-			if p.term.has_deferred_reflow() {
-				p.term.settle_reflow();
+			if p.settle_reflow() {
 				self.backlog.reflow.remove(&pane);
 				saved = None;
 			}
-			let numbering = p.term.screen().history_generation();
-			p.sent.numbered(p.seq, numbering);
 			let screen = p.term.screen();
 			if live_checkpoint && !screen.can_save_live() {
 				if let Some(client) = self.clients.get_mut(&from) {
@@ -4125,7 +4128,7 @@ impl Daemon {
 			let password = Reply::PasswordInput { pane, on: p.password_input() };
 			frames.extend(framed(&password).map(SharedFrame::from));
 			frames.extend(view.as_ref().and_then(framed).map(SharedFrame::from));
-			(scrollback_end(screen), numbering)
+			(scrollback_end(screen), screen.history_generation())
 		};
 		#[cfg(hosts)]
 		if client.conn.version >= wire::PLUGIN_UI_LEVEL

@@ -217,9 +217,7 @@ impl Daemon {
 					&& (!p.term.has_deferred_reflow() || self.saves.resume_dirty)
 			})
 			.map(|(&pane, p)| {
-				if p.term.has_deferred_reflow() {
-					p.term.settle_reflow();
-					p.sent.numbered(p.seq, p.term.screen().history_generation());
+				if p.settle_reflow() {
 					self.backlog.reflow.remove(&pane);
 				}
 				p.state_dirty = false;
@@ -262,6 +260,9 @@ impl Daemon {
 	/// replaces the one saved before, which would restore them.
 	pub(super) fn state(&mut self) -> Option<State> {
 		if !self.windows.layouts.is_empty() {
+			while let Some(id) = self.backlog.panes.pop_front() {
+				self.output(id);
+			}
 			self.settle_all_reflows();
 			self.saves.hold();
 			let mut kept = self.snapshot(state::PANE_HISTORY_CAP);
