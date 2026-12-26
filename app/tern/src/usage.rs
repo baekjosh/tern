@@ -1163,19 +1163,26 @@ pub fn fixture(now: Timestamp) -> Report {
 /// (`anthropic`) and single-account (`stencil`) providers.
 pub fn fixture_held(now: Timestamp) -> Report {
 	let last = fixture(now - jiff::SignedDuration::from_hours(6));
+	let claude = last.provider("anthropic");
+	let claude_email = |i: usize| {
+		claude
+			.and_then(|p| p.accounts.get(i))
+			.and_then(|a| a.who.as_deref())
+			.unwrap_or_default()
+	};
 	let doc = json!({
 		"generatedAt": now.as_millisecond(),
 		"reports": [],
 		"accountsWithoutUsage": [
-			{"provider": "anthropic", "type": "oauth", "email": "alan@turing.io"},
-			{"provider": "anthropic", "type": "oauth", "email": "linus@example.org"},
-			{"provider": "anthropic", "type": "oauth", "email": "edsger@example.com"},
-			{"provider": "anthropic", "type": "oauth", "email": "barbara@example.net"},
-			{"provider": "anthropic", "type": "oauth", "email": "katherine@example.com"},
+			{"provider": "anthropic", "type": "oauth", "email": claude_email(2)},
+			{"provider": "anthropic", "type": "oauth", "email": claude_email(3)},
+			{"provider": "anthropic", "type": "oauth", "email": claude_email(4)},
+			{"provider": "anthropic", "type": "oauth", "email": claude_email(5)},
+			{"provider": "anthropic", "type": "oauth", "email": claude_email(6)},
 			{"provider": "stencil", "type": "oauth", "email": "grace@example.com"},
 		],
 		"disabledCredentials": [
-			{"provider": "anthropic", "type": "oauth", "email": "ada@example.com",
+			{"provider": "anthropic", "type": "oauth", "email": claude_email(0),
 			 "cause": "Refresh token expired"},
 			{"provider": "anthropic", "type": "oauth", "email": "margaret@example.com",
 			 "cause": "oauth refresh failed: invalid_grant"},
@@ -1183,7 +1190,7 @@ pub fn fixture_held(now: Timestamp) -> Report {
 			 "cause": "Refresh token expired"},
 		],
 		"orgPolicyRejectedAccounts": [
-			{"provider": "anthropic", "type": "oauth", "email": "grace@hopper.dev",
+			{"provider": "anthropic", "type": "oauth", "email": claude_email(1),
 			 "status": "rejected by org policy", "eligible": false},
 			{"provider": "stencil", "type": "oauth", "email": "grace@example.com",
 			 "status": "rejected by org policy", "eligible": false},
