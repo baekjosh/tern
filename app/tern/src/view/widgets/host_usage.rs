@@ -163,6 +163,14 @@ impl HostUsage {
 		news
 	}
 
+	/// Whether this host's last completed reply is still live (neither
+	/// disconnected nor lost since) and reported `id` silent.
+	pub(super) fn silent_now(&self, id: &str) -> bool {
+		self.fetched.is_some()
+			&& self.failed.is_none()
+			&& self.report.as_ref().is_some_and(|r| r.is_silent(id))
+	}
+
 	/// The host is out of reach: its reading is held at once, and asked for
 	/// again once it is back.
 	fn hold(&mut self, now: Timestamp) {
@@ -497,5 +505,108 @@ mod tests {
 		let (p, source) = feeds.provider("anthropic").unwrap();
 		assert!(matches!(source, Source::Host(_)));
 		assert_eq!(p.peak(), 0.25);
+	}
+
+	#[test]
+	fn a_disconnected_host_does_not_claim_omp_reports_no_usage_now() {
+		let live = json!({
+			"generatedAt": 0,
+			"reports": [{
+				"provider": "anthropic",
+				"fetchedAt": 0,
+				"metadata": {"email": "ada@example.com"},
+				"limits": [{
+					"id": "anthropic:5h",
+					"scope": {"provider": "anthropic", "windowId": "5h"},
+					"window": {"id": "5h", "label": "5 Hour", "durationMs": 18_000_000},
+					"amount": {"usedFraction": 0.4, "unit": "percent"},
+				}],
+			}],
+		});
+		let silent = |generated_ms: i64| {
+			json!({
+				"generatedAt": generated_ms,
+				"reports": [],
+				"disabledCredentials": [{
+					"provider": "anthropic",
+					"type": "oauth",
+					"email": "ada@example.com",
+					"cause": "Refresh token expired",
+				}],
+				"capacity": {},
+			})
+		};
+		let (client, sent) = recording(OMP_USAGE_LEVEL, None);
+		let mut feeds = Feeds::default();
+		feeds.ask_hosts(&[(1, Some(&client))], false, NOW);
+		let &(id, ticket, _) = asked(&sent).last().unwrap();
+		answer(&client, id, ticket, Ok(live));
+		take_at(&mut feeds, NOW);
+
+		// Reachable silent reply: tooltip says omp reports no usage for it now.
+		let ten = NOW + jiff::SignedDuration::from_mins(10);
+		feeds.ask_hosts(&[(1, Some(&client))], true, ten);
+		let &(id, ticket, _) = asked(&sent).last().unwrap();
+		answer(&client, id, ticket, Ok(silent(600_000)));
+		take_at(&mut feeds, ten);
+		let (_, source) = feeds.provider("anthropic").unwrap();
+		assert!(feeds.is_silent(source, "anthropic"));
+
+		let mut app = Tern::new(Session::new(
+			Settings { widgets: vec![Placed::new("usage:anthropic")], ..Settings::default() },
+			PathBuf::from("/tmp"),
+			true,
+		));
+		let face_title = |app: &mut Tern, feeds: Feeds, now: Timestamp| -> (Feeds, String) {
+			app.widgets.feeds = feeds;
+			let cx = crate::view::widgets::face::Cx { app, facts: None, decls: &[], pane: None, now };
+			let face =
+				crate::view::widgets::face::usage(&cx, "anthropic", crate::widgets::Style::Text);
+			let title = match face {
+				crate::view::widgets::draw::Face::Meter(meter, _) => meter.title,
+				other => panic!("expected meter face, got {other:?}"),
+			};
+			(std::mem::take(&mut app.widgets.feeds), title)
+		};
+
+		let (mut feeds, title) = face_title(&mut app, feeds, ten);
+		assert!(title.ends_with("\nRead 10m ago; omp reports no usage for it now"), "{title}");
+
+		// Host disconnects: reading stays held, but must not claim omp reports no
+		// usage now.
+		let fifteen = NOW + jiff::SignedDuration::from_mins(15);
+		feeds.ask_hosts(&[(1, None)], false, fifteen);
+		let (p, source) = feeds.provider("anthropic").unwrap();
+		assert_eq!(p.held, Some(NOW));
+		assert!(!feeds.is_silent(source, "anthropic"));
+		let (mut feeds, title) = face_title(&mut app, feeds, fifteen);
+		assert!(title.ends_with("\nRead 15m ago"), "{title}");
+		assert!(!title.contains("omp reports no usage for it now"), "{title}");
+
+		// Reconnect: still not silent until the reconnected host replies.
+		let (back, back_sent) = recording(OMP_USAGE_LEVEL, None);
+		let twenty = NOW + jiff::SignedDuration::from_mins(20);
+		feeds.ask_hosts(&[(1, Some(&back))], false, twenty);
+		let (_, source) = feeds.provider("anthropic").unwrap();
+		assert!(!feeds.is_silent(source, "anthropic"));
+
+		// A fresh silent reply restores the claim, and an in-flight `Lost` drops
+		// it again.
+		let &(id, ticket, _) = asked(&back_sent).last().unwrap();
+		answer(&back, id, ticket, Ok(silent(1_200_000)));
+		take_at(&mut feeds, twenty);
+		let (_, source) = feeds.provider("anthropic").unwrap();
+		assert!(feeds.is_silent(source, "anthropic"));
+
+		let twenty_five = NOW + jiff::SignedDuration::from_mins(25);
+		feeds.ask_hosts(&[(1, Some(&back))], true, twenty_five);
+		let &(id, ticket, _) = asked(&back_sent).last().unwrap();
+		answer(&back, id, ticket, Err(OmpFailure::Lost));
+		take_at(&mut feeds, twenty_five);
+		let (_, source) = feeds.provider("anthropic").unwrap();
+		assert!(!feeds.is_silent(source, "anthropic"));
+		let (_, title) = face_title(&mut app, feeds, twenty_five);
+		assert!(title.ends_with("\nRead 25m ago"), "{title}");
+		assert!(!title.contains("omp reports no usage for it now"), "{title}");
 	}
 }

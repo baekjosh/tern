@@ -76,6 +76,9 @@ enum Body {
 struct Usage {
 	/// The pooled section's heading.
 	heading:  String,
+	/// A single account's current diagnostic (`Signed out` / `Org policy`),
+	/// shown on the limits heading so the account is never listed twice.
+	notice:   Option<Notice>,
 	/// Each window, pooled.
 	windows:  Vec<Win>,
 	/// The account rows' column labels (`5h`, `Fab`): one per cell of every
@@ -85,6 +88,14 @@ struct Usage {
 	accounts: Vec<Row>,
 	/// The other accounts.
 	others:   Vec<Other>,
+}
+
+/// An account's current diagnostic (`Signed out` / `Org policy`).
+struct Notice {
+	/// Short label (`Signed out`, `Org policy`).
+	note:  String,
+	/// Full reason tooltip.
+	title: String,
 }
 
 /// One pooled window.
@@ -116,6 +127,9 @@ struct Row {
 	local:  String,
 	/// `@domain`, or empty.
 	domain: String,
+	/// Its current diagnostic (`Signed out` / `Org policy`), when held after
+	/// its credentials were disabled or rejected.
+	note:   Option<String>,
 	/// A cell per headline window; `None` where it has no limit.
 	cells:  Vec<Option<CellView>>,
 	/// The tooltip.
@@ -452,7 +466,14 @@ fn usage(p: &Provider, now: Timestamp) -> (Body, String) {
 	} else {
 		tr!("widgets.cards_usage.limits").into_owned()
 	};
-	(Body::Usage(Usage { heading, windows, columns: labels, accounts, others }), sub)
+	let notice = single.and_then(|a| {
+		let name = a
+			.who
+			.as_deref()
+			.map_or_else(|| tr!("widgets.cards_usage.this_account"), std::borrow::Cow::Borrowed);
+		diagnostic(&name, a.disabled.as_deref(), a.rejected.as_deref())
+	});
+	(Body::Usage(Usage { heading, notice, windows, columns: labels, accounts, others }), sub)
 }
 
 /// Account `a` (the `n`th) as a row of cells for windows `columns`, named
@@ -460,9 +481,10 @@ fn usage(p: &Provider, now: Timestamp) -> (Body, String) {
 fn row(a: &Account, n: usize, columns: &[usize], labels: &[String], now: Timestamp) -> Row {
 	let (local, domain) = who(a.who.as_deref(), n);
 	let bind = a.binding(columns);
-	let mut title = a.who.clone().unwrap_or_else(|| {
+	let name = a.who.clone().unwrap_or_else(|| {
 		tr!("widgets.cards_usage.account", value = stencil_i18n::Arg::display(&(n + 1)),)
 	});
+	let mut title = name.clone();
 	if let Some(plan) = &a.plan {
 		let _ = write!(title, " · {plan}");
 	}
@@ -496,7 +518,11 @@ fn row(a: &Account, n: usize, columns: &[usize], labels: &[String], now: Timesta
 			})
 		})
 		.collect();
-	Row { local, domain, cells, title }
+	let notice = diagnostic(&name, a.disabled.as_deref(), a.rejected.as_deref());
+	if let Some(notice) = &notice {
+		let _ = write!(title, "\n{}", notice.title);
+	}
+	Row { local, domain, note: notice.map(|n| n.note), cells, title }
 }
 
 /// What the card says of limit `c`'s pace at `now`: nothing once its window
@@ -540,10 +566,37 @@ fn window_name(p: &Provider, w: &Window, short: bool) -> String {
 	}
 }
 
+/// Short label and tooltip for an account's disabled or org-policy diagnostic.
+fn diagnostic(name: &str, disabled: Option<&str>, rejected: Option<&str>) -> Option<Notice> {
+	if let Some(why) = disabled {
+		Some(Notice {
+			note:  tr!("widgets.cards_usage.signed_out").into_owned(),
+			title: tr!(
+				"widgets.cards_usage.omp_stopped_using_it_log_in_again_with_omp",
+				name = stencil_i18n::Arg::display(&name),
+				why = stencil_i18n::Arg::display(&why),
+			),
+		})
+	} else {
+		rejected.map(|why| Notice {
+			note:  tr!("widgets.cards_usage.org_policy").into_owned(),
+			title: tr!(
+				"widgets.cards_usage.omp_rejected_by_org_policy",
+				name = stencil_i18n::Arg::display(&name),
+				why = stencil_i18n::Arg::display(&why),
+			),
+		})
+	}
+}
+
 /// Account `a` (the `n`th) of provider `p`, which has no headline window:
 /// what it has instead.
 fn other(p: &Provider, a: &Account, n: usize) -> Other {
 	let (local, domain) = who(a.who.as_deref(), n);
+	let name = a
+		.who
+		.as_deref()
+		.map_or_else(|| tr!("widgets.cards_usage.this_account"), std::borrow::Cow::Borrowed);
 	let have: Vec<String> = p
 		.windows
 		.iter()
@@ -557,18 +610,27 @@ fn other(p: &Provider, a: &Account, n: usize) -> Other {
 			})
 		})
 		.collect();
-	let note = if have.is_empty() {
-		tr!("widgets.cards_usage.no_usage").into_owned()
-	} else {
-		have.join(" · ")
+	let notice = diagnostic(&name, a.disabled.as_deref(), a.rejected.as_deref());
+	let (note, tone, title) = match (have.is_empty(), notice) {
+		(false, Some(notice)) => {
+			let amounts = have.join(" · ");
+			let note = format!("{amounts} · {}", notice.note);
+			let title = format!("{name}: {amounts}\n{}", notice.title);
+			(note, Some("warn"), title)
+		},
+		(true, Some(notice)) => (notice.note, Some("warn"), notice.title),
+		(false, None) => {
+			let note = have.join(" · ");
+			let title = format!("{name}: {note}");
+			(note, None, title)
+		},
+		(true, None) => {
+			let note = tr!("widgets.cards_usage.no_usage").into_owned();
+			let title = format!("{name}: {note}");
+			(note, None, title)
+		},
 	};
-	let title = format!(
-		"{}: {note}",
-		a.who
-			.as_deref()
-			.map_or_else(|| tr!("widgets.cards_usage.this_account"), std::borrow::Cow::Borrowed)
-	);
-	Other { local, domain, note, tone: None, title }
+	Other { local, domain, note, tone, title }
 }
 
 /// A quiet account's line.
@@ -579,32 +641,11 @@ fn quiet(q: &Quiet) -> Other {
 		None => (tr!("widgets.cards_usage.an_account").into_owned(), String::new()),
 	};
 	let name = q.who.clone().unwrap_or_else(|| local.clone());
-	if let Some(why) = &q.disabled {
-		Other {
-			local,
-			domain,
-			note: tr!("widgets.cards_usage.signed_out").into_owned(),
-			tone: Some("warn"),
-			title: tr!(
-				"widgets.cards_usage.omp_stopped_using_it_log_in_again_with_omp",
-				name = stencil_i18n::Arg::display(&name),
-				why = stencil_i18n::Arg::display(&why),
-			),
-		}
-	} else if let Some(why) = &q.rejected {
-		Other {
-			local,
-			domain,
-			note: tr!("widgets.cards_usage.org_policy").into_owned(),
-			tone: Some("warn"),
-			title: tr!(
-				"widgets.cards_usage.omp_rejected_by_org_policy",
-				name = stencil_i18n::Arg::display(&name),
-				why = stencil_i18n::Arg::display(&why),
-			),
-		}
-	} else {
-		Other {
+	match diagnostic(&name, q.disabled.as_deref(), q.rejected.as_deref()) {
+		Some(notice) => {
+			Other { local, domain, note: notice.note, tone: Some("warn"), title: notice.title }
+		},
+		None => Other {
 			local,
 			domain,
 			note: tr!("widgets.cards_usage.no_usage").into_owned(),
@@ -613,7 +654,7 @@ fn quiet(q: &Quiet) -> Other {
 				"widgets.cards_usage.omp_has_no_usage_to_show_for_it",
 				name = stencil_i18n::Arg::display(&name),
 			),
-		}
+		},
 	}
 }
 
@@ -765,7 +806,12 @@ fn sections(doc: &mut Document, parent: NodeId, body: &Body) -> NodeId {
 				},
 				Body::Usage(u) => {
 					<div class="wgc-sec wgc-usage-pool">
-						<div class="wgc-sh"><span>{u.heading.as_str()}</span></div>
+						<div class="wgc-sh">
+							<span>{u.heading.as_str()}</span>
+							if let Some(notice) = &u.notice {
+								<span class="wgc-usage-note" data-tone="warn" title={&notice.title}>{notice.note.as_str()}</span>
+							}
+						</div>
 						for (i, w) in u.windows.iter().enumerate(), key = key(&u.windows, i, |w| (&w.name, "")) {
 							<div class="wgc-usage-win" title={&w.title} data-level={w.level}>
 								<div class="wgc-usage-wl">
@@ -790,10 +836,13 @@ fn sections(doc: &mut Document, parent: NodeId, body: &Body) -> NodeId {
 						<div class="wgc-sec wgc-usage-accts">
 							<div class="wgc-sh"><span>{tr!("widgets.cards_usage.accounts")}</span></div>
 							for (i, a) in u.accounts.iter().enumerate(), key = key(&u.accounts, i, |a| (&a.local, &a.domain)) {
-								<div class="wgc-usage-acct" title={&a.title}>
+								<div class="wgc-usage-acct" class:noted={a.note.is_some()} title={&a.title}>
 									<div class="wgc-usage-who">
 										<span class="wgc-usage-local">{a.local.as_str()}</span>
 										<span class="wgc-usage-dom">{a.domain.as_str()}</span>
+										if let Some(note) = &a.note {
+											<span class="wgc-usage-note" data-tone="warn">{note.as_str()}</span>
+										}
 									</div>
 									for (col, (label, cell)) in u.columns.iter().zip(&a.cells).enumerate(), key = key(&u.windows, col, |w| (&w.name, "")) {
 										<div class="wgc-usage-cell" class:none={cell.is_none()} aria-hidden={cell.is_none().then_some("true")}
@@ -1024,6 +1073,144 @@ mod tests {
 		let body = doc.body();
 		card.paint(&mut doc, body);
 		assert_eq!(toned(&doc, ".wgc-usage-when"), [warned("Last read 6h ago")]);
-		assert_eq!(toned(&doc, ".wgc-usage-note"), [warned("Org policy"), warned("Signed out")]);
+		assert_eq!(
+			doc.query_all(".wgc-sub")
+				.unwrap()
+				.into_iter()
+				.map(|n| doc.text_content(n))
+				.collect::<Vec<_>>(),
+			["ada@example.com"],
+		);
+		assert_eq!(toned(&doc, ".wgc-usage-pool .wgc-sh .wgc-usage-note"), [warned("Signed out")]);
+		// `ada@example.com` is shown once (header + Limits diagnostic), never
+		// duplicated in Other accounts.
+		assert_eq!(
+			doc.query_all(".wgc-usage-other .wgc-usage-local")
+				.unwrap()
+				.into_iter()
+				.map(|n| doc.text_content(n))
+				.collect::<Vec<_>>(),
+			["grace"],
+		);
+		assert_eq!(toned(&doc, ".wgc-usage-other .wgc-usage-note"), [warned("Org policy")]);
+	}
+
+	#[test]
+	fn a_multi_account_held_card_shows_each_affected_account_once() {
+		const HOUR: i64 = 3_600_000;
+		const NOW: i64 = 1_800_000_000_000;
+		let now = Timestamp::from_millisecond(NOW + 6 * HOUR).expect("a time");
+		let report = crate::usage::fixture_held(now);
+		let claude = report.provider("anthropic").expect("held claude");
+		let mut card = UsageCard {
+			id: String::from("anthropic"),
+			provider: Some(claude.clone()),
+			report: true,
+			generated: claude.held,
+			now: Some(now),
+			..UsageCard::default()
+		};
+		let mut doc = Document::new();
+		let body = doc.body();
+		card.paint(&mut doc, body);
+
+		assert_eq!(toned(&doc, ".wgc-usage-when"), [warned("Last read 6h ago")]);
+		let acct_locals: Vec<_> = doc
+			.query_all(".wgc-usage-acct .wgc-usage-local")
+			.unwrap()
+			.into_iter()
+			.map(|n| doc.text_content(n))
+			.collect();
+		assert_eq!(acct_locals, ["ada", "grace", "alan", "linus", "edsger", "barbara"]);
+		assert_eq!(toned(&doc, ".wgc-usage-acct .wgc-usage-note"), [
+			warned("Signed out"),
+			warned("Org policy")
+		],);
+		let other_locals: Vec<_> = doc
+			.query_all(".wgc-usage-other .wgc-usage-local")
+			.unwrap()
+			.into_iter()
+			.map(|n| doc.text_content(n))
+			.collect();
+		// Neither `ada` nor `grace` is duplicated in Other accounts.
+		assert_eq!(other_locals, ["katherine", "margaret"]);
+		assert_eq!(toned(&doc, ".wgc-usage-other .wgc-usage-note"), [
+			quiet_pace("$1,009 of $10,000 extra usage"),
+			warned("Signed out")
+		],);
+
+		// A disabled extra-usage-only account keeps its historical total and
+		// carries the diagnostic on that same line.
+		let mut disabled_extra = claude.clone();
+		disabled_extra.accounts[6].disabled = Some(String::from("Refresh token expired"));
+		let mut card = UsageCard {
+			id: String::from("anthropic"),
+			provider: Some(disabled_extra),
+			report: true,
+			generated: claude.held,
+			now: Some(now),
+			..UsageCard::default()
+		};
+		let mut doc = Document::new();
+		let body = doc.body();
+		card.paint(&mut doc, body);
+		assert_eq!(toned(&doc, ".wgc-usage-other .wgc-usage-note"), [
+			warned("$1,009 of $10,000 extra usage · Signed out"),
+			warned("Signed out")
+		]);
+	}
+
+	#[test]
+	fn a_provider_reported_only_under_org_policy_rejected_accounts_stays_held() {
+		const HOUR: i64 = 3_600_000;
+		const NOW: i64 = 1_800_000_000_000;
+		let live = serde_json::json!({
+			"generatedAt": NOW,
+			"reports": [{
+				"provider": "anthropic",
+				"fetchedAt": NOW,
+				"metadata": {"email": "ada@example.com"},
+				"limits": [{
+					"id": "anthropic:7d",
+					"scope": {"provider": "anthropic", "windowId": "7d"},
+					"window": {"id": "7d", "label": "7 Day", "durationMs": 7 * 24 * HOUR, "resetsAt": NOW + HOUR},
+					"amount": {"usedFraction": 0.99},
+				}],
+			}],
+		});
+		let org_only = serde_json::json!({
+			"generatedAt": NOW + 6 * HOUR,
+			"reports": [],
+			"orgPolicyRejectedAccounts": [{
+				"provider": "anthropic",
+				"type": "oauth",
+				"email": "ada@example.com",
+				"status": "rejected by org policy",
+				"eligible": false,
+			}],
+			"capacity": {},
+		});
+		let last = crate::usage::parse(live.to_string().as_bytes()).expect("live reads");
+		let mut report = crate::usage::parse(org_only.to_string().as_bytes()).expect("silent reads");
+		assert!(report.is_silent("anthropic"));
+		let now = Timestamp::from_millisecond(NOW + 6 * HOUR).expect("a time");
+		report.hold(&last, now);
+		let provider = report
+			.provider("anthropic")
+			.expect("org-policy-only provider stays held");
+		let mut card = UsageCard {
+			id: String::from("anthropic"),
+			provider: Some(provider.clone()),
+			report: true,
+			generated: provider.held,
+			now: Some(now),
+			..UsageCard::default()
+		};
+		let mut doc = Document::new();
+		let body = doc.body();
+		card.paint(&mut doc, body);
+		assert_eq!(toned(&doc, ".wgc-usage-when"), [warned("Last read 6h ago")]);
+		assert_eq!(toned(&doc, ".wgc-usage-pool .wgc-sh .wgc-usage-note"), [warned("Org policy")]);
+		assert!(doc.query_all(".wgc-usage-other").unwrap().is_empty());
 	}
 }

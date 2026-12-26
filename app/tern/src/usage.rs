@@ -66,9 +66,10 @@ impl Report {
 	/// Keeps `last`'s reading of each provider omp went silent on (its
 	/// broker out of reach, its cache just cleared, its credentials disabled
 	/// or rejected by org policy) while the reading is within [`HOLD`] of
-	/// `now`, marked [`Provider::held`], and refreshes its [`Provider::quiet`]
-	/// accounts from this report. A provider whose accounts are gone is not
-	/// silent and leaves with them.
+	/// `now`, marked [`Provider::held`]. Matching accounts keep their
+	/// historical limits and take the current report's disabled/rejected
+	/// diagnostic in place; remaining accounts refresh [`Provider::quiet`].
+	/// A provider whose accounts are gone is not silent and leaves with them.
 	pub fn hold(&mut self, last: &Self, now: Timestamp) {
 		let held: Vec<Provider> = self
 			.silent
@@ -76,19 +77,24 @@ impl Report {
 			.filter_map(|silent| {
 				let old = last.provider(&silent.id)?;
 				let read = old.held.or_else(|| old.read_at(last.generated))?;
+				let mut accounts = old.accounts.clone();
+				for account in &mut accounts {
+					let matched = account
+						.who
+						.as_deref()
+						.and_then(|who| silent.quiet.iter().find(|q| q.who.as_deref() == Some(who)));
+					account.disabled = matched.and_then(|q| q.disabled.clone());
+					account.rejected = matched.and_then(|q| q.rejected.clone());
+				}
 				let quiet = silent
 					.quiet
 					.iter()
-					.filter(|q| {
-						q.disabled.is_some()
-							|| q.rejected.is_some()
-							|| q.who.is_none()
-							|| !old.accounts.iter().any(|a| a.who == q.who)
-					})
+					.filter(|q| q.who.is_none() || !accounts.iter().any(|a| a.who == q.who))
 					.cloned()
 					.collect();
 				(now.duration_since(read) <= HOLD).then(|| Provider {
 					held: Some(read),
+					accounts,
 					quiet,
 					..old.clone()
 				})
@@ -256,15 +262,21 @@ impl Window {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Account {
 	/// Who it is: its email, else its login.
-	pub who:     Option<String>,
+	pub who:      Option<String>,
 	/// Its plan: omp's display name as given (`Max 20x`, `omp pass Pro`),
 	/// else its plan id in sentence case (`Max`, `Individual pro`).
-	pub plan:    Option<String>,
+	pub plan:     Option<String>,
 	/// When omp last asked the provider about it.
-	pub fetched: Option<Timestamp>,
+	pub fetched:  Option<Timestamp>,
 	/// Its own limit in each of the provider's windows, by index into
 	/// [`Provider::windows`]; `None` where it has none.
-	pub cells:   Vec<Option<Cell>>,
+	pub cells:    Vec<Option<Cell>>,
+	/// Why omp stopped using its credentials in a later silent report, when it
+	/// did: it is signed out until it logs in again.
+	pub disabled: Option<String>,
+	/// Why omp excluded it under an org policy in a later silent report, when
+	/// it did.
+	pub rejected: Option<String>,
 }
 
 impl Account {
@@ -748,6 +760,8 @@ fn account(report: Option<&Map<String, Value>>, cells: Vec<Option<Cell>>) -> Acc
 			.or_else(|| text("planType").or_else(|| text("plan")).map(plan)),
 		fetched: report.and_then(|r| r.get("fetchedAt")).and_then(timestamp),
 		cells,
+		disabled: None,
+		rejected: None,
 	}
 }
 
@@ -1142,6 +1156,47 @@ pub fn fixture(now: Timestamp) -> Report {
 	parse(doc.to_string().as_bytes()).unwrap_or_default()
 }
 
+/// Held usage fixture (`widgets fixture held`).
+///
+/// Takes [`fixture`] six hours before `now` and holds it across a silent omp
+/// report with disabled and org-policy-rejected accounts on both multi-account
+/// (`anthropic`) and single-account (`stencil`) providers.
+pub fn fixture_held(now: Timestamp) -> Report {
+	let last = fixture(now - jiff::SignedDuration::from_hours(6));
+	let doc = json!({
+		"generatedAt": now.as_millisecond(),
+		"reports": [],
+		"accountsWithoutUsage": [
+			{"provider": "anthropic", "type": "oauth", "email": "alan@turing.io"},
+			{"provider": "anthropic", "type": "oauth", "email": "linus@example.org"},
+			{"provider": "anthropic", "type": "oauth", "email": "edsger@example.com"},
+			{"provider": "anthropic", "type": "oauth", "email": "barbara@example.net"},
+			{"provider": "anthropic", "type": "oauth", "email": "katherine@example.com"},
+			{"provider": "stencil", "type": "oauth", "email": "grace@example.com"},
+		],
+		"disabledCredentials": [
+			{"provider": "anthropic", "type": "oauth", "email": "ada@example.com",
+			 "cause": "Refresh token expired"},
+			{"provider": "anthropic", "type": "oauth", "email": "margaret@example.com",
+			 "cause": "oauth refresh failed: invalid_grant"},
+			{"provider": "stencil", "type": "oauth", "email": "ada@example.com",
+			 "cause": "Refresh token expired"},
+		],
+		"orgPolicyRejectedAccounts": [
+			{"provider": "anthropic", "type": "oauth", "email": "grace@hopper.dev",
+			 "status": "rejected by org policy", "eligible": false},
+			{"provider": "stencil", "type": "oauth", "email": "grace@example.com",
+			 "status": "rejected by org policy", "eligible": false},
+			{"provider": "xai-oauth", "type": "oauth", "email": "ada@example.com",
+			 "status": "rejected by org policy", "eligible": false},
+		],
+		"capacity": {},
+	});
+	let mut report = parse(doc.to_string().as_bytes()).unwrap_or_default();
+	report.hold(&last, now);
+	report
+}
+
 /// What the widget says of a run that brought no report, in this window's
 /// language wherever omp ran.
 pub fn why(failure: &OmpFailure) -> String {
@@ -1513,14 +1568,50 @@ mod tests {
 			.provider("anthropic")
 			.expect("disabled provider stays held");
 		assert_eq!(claude.held, Timestamp::from_millisecond(NOW - 180_000).ok());
-		assert!(
-			claude.quiet.iter().any(|q| {
-				q.who.as_deref() == Some("ada@example.com")
-					&& q.disabled.as_deref() == Some("Refresh token expired")
-			}),
-			"quiet accounts should surface the newly disabled account: {:?}",
-			claude.quiet
-		);
+		assert_eq!(claude.accounts.len(), 1);
+		assert_eq!(claude.accounts[0].who.as_deref(), Some("ada@example.com"));
+		assert_eq!(claude.accounts[0].disabled.as_deref(), Some("Refresh token expired"));
+		assert!(claude.quiet.is_empty(), "affected account is not duplicated into quiet");
+	}
+
+	#[test]
+	fn a_provider_reported_only_under_org_policy_rejected_accounts_is_silent_and_held() {
+		let live = json!({
+			"generatedAt": NOW,
+			"reports": [{
+				"provider": "anthropic",
+				"fetchedAt": NOW - 60_000,
+				"metadata": {"email": "ada@example.com"},
+				"limits": [{
+					"id": "anthropic:7d",
+					"scope": {"provider": "anthropic", "windowId": "7d"},
+					"window": {"id": "7d", "label": "7 Day", "durationMs": 7 * 24 * HOUR, "resetsAt": NOW + HOUR},
+					"amount": {"usedFraction": 0.8},
+				}],
+			}],
+		});
+		let last = parse(live.to_string().as_bytes()).expect("live reads");
+		let rejected_only = json!({
+			"generatedAt": NOW + HOUR,
+			"reports": [],
+			"orgPolicyRejectedAccounts": [{
+				"provider": "anthropic",
+				"type": "oauth",
+				"email": "ada@example.com",
+				"status": "rejected by org policy",
+				"eligible": false,
+			}],
+			"capacity": {},
+		});
+		let mut next = parse(rejected_only.to_string().as_bytes()).expect("silent reads");
+		assert!(next.is_silent("anthropic"));
+		next.hold(&last, at(1).expect("a time"));
+		let claude = next
+			.provider("anthropic")
+			.expect("org-policy-only provider stays held");
+		assert_eq!(claude.held, Timestamp::from_millisecond(NOW - 60_000).ok());
+		assert_eq!(claude.accounts[0].rejected.as_deref(), Some("rejected by org policy"));
+		assert!(claude.quiet.is_empty());
 	}
 
 	#[test]

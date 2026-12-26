@@ -180,8 +180,17 @@
 		align-items: center;
 		gap: 4px;
 		min-height: 40px;
+		&.noted {
+			padding: 4px 0;
+		}
 		& + .wgc-usage-acct {
 			border-top: 1px solid var(--l1);
+		}
+		.wgc-usage-note {
+			overflow: hidden;
+			font-size: 11px;
+			line-height: 14px;
+			text-overflow: ellipsis;
 		}
 	}
 	.wgc-usage-who {
@@ -311,6 +320,7 @@
 	.wgc-usage-note {
 		flex: none;
 		font-size: 11.5px;
+		font-weight: 400;
 		font-variant-numeric: tabular-nums;
 		white-space: nowrap;
 		color: var(--t3);

@@ -190,12 +190,14 @@ impl Feeds {
 		readings
 	}
 
-	/// Whether `source`'s latest report knew accounts of provider `id` without
-	/// usage to tell.
+	/// Whether `source`'s latest completed report is still current and knew
+	/// accounts of provider `id` without usage to tell.
 	pub(super) fn is_silent(&self, source: Source<'_>, id: &str) -> bool {
 		match source {
-			Source::Here => self.usage.as_ref().is_some_and(|r| r.is_silent(id)),
-			Source::Host(usage) => usage.report.as_ref().is_some_and(|r| r.is_silent(id)),
+			Source::Here => {
+				self.failed.is_none() && self.usage.as_ref().is_some_and(|r| r.is_silent(id))
+			},
+			Source::Host(usage) => usage.silent_now(id),
 			Source::Chat => false,
 		}
 	}
@@ -378,6 +380,13 @@ impl Feeds {
 			.collect();
 		self.usage = Some(crate::usage::fixture(now));
 		self.failed = None;
+	}
+
+	/// Same as [`Self::fixture`], with held usage readings carrying disabled
+	/// and org-policy-rejected account diagnostics.
+	pub fn fixture_held(&mut self, now: Timestamp) {
+		self.fixture(now);
+		self.usage = Some(crate::usage::fixture_held(now));
 	}
 }
 

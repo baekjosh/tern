@@ -15,7 +15,7 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
-- Usage cards now mark held readings as `Last read …`, surface accounts disabled or rejected by org policy while held, and keep this machine's held reading over an unfocused remote host when both cached the same fetch
+- Held usage cards now show "Last read …", mark signed-out and org-policy accounts in place, and prefer this machine over an unfocused host on ties
 
 ## 1.0.4
 
