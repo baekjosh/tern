@@ -2743,8 +2743,7 @@ fn passive_mirror_tracks_holders_geometry_at_output_boundary_and_returns_credit(
 	);
 }
 
-#[test]
-fn live_drag_ignores_stale_self_echo_but_follows_other_holder() {
+fn sizing_holder() -> (Client, Arc<Mutex<Vec<Request>>>, Terminal) {
 	let (client, sent) = recording(wire::VERSION, None);
 	client.shared.welcomed(1, wire::VERSION, None);
 	client.focus(true);
@@ -2763,10 +2762,37 @@ fn live_drag_ignores_stale_self_echo_but_follows_other_holder() {
 		child_pid:  None,
 		holder:     Some(1),
 	});
-	let mut term = client
+	let term = client
 		.take_terminal(1, Config::default())
 		.expect("pane 1's screen");
 	drain(&sent);
+	(client, sent, term)
+}
+
+#[test]
+fn unfocused_holder_follows_its_box_without_claiming_focus() {
+	let (client, sent, mut term) = sizing_holder();
+	client.focus(false);
+	assert!(!client.holds_sizing(1));
+	client.report_size(1, 18, 6, 144, 102);
+	assert_eq!(drain(&sent), [Request::Resize {
+		pane:   1,
+		cols:   18,
+		rows:   6,
+		width:  144,
+		height: 102,
+	}]);
+	assert!(shows_bottom(&term));
+	client
+		.shared
+		.apply(Reply::PaneResized { pane: 1, cols: 18, rows: 6, holder: 1 });
+	term.pump();
+	assert_eq!((term.screen().cols(), term.screen().rows()), (18, 6));
+}
+
+#[test]
+fn live_drag_ignores_stale_self_echo_but_follows_other_holder() {
+	let (client, sent, mut term) = sizing_holder();
 
 	assert!(client.holds_sizing(1));
 	term.resize(25, 8);

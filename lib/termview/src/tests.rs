@@ -2292,6 +2292,55 @@ fn command_blocks_keep_the_toolbar_of_a_command_whose_prompt_is_above_the_view()
 	});
 }
 
+fn grid_viewport(h: f32, scale: f32) -> (Document, Grid) {
+	<stencil_effects::Effects as stencil_ui::Plugin>::register();
+	<stencil_kit::Kit as stencil_ui::Plugin>::register();
+	let mut doc = Document::new();
+	doc.add_compiled(&SHEET);
+	doc.set_viewport(800.0, h, scale);
+	let body = doc.body();
+	let grid = Grid::mount(&mut doc, body);
+	doc.set_style(grid.root(), format!("width:800px;height:{h}px"));
+	doc.update(0.0);
+	(doc, grid)
+}
+
+#[test]
+fn passive_shell_keeps_the_prompt_in_view() {
+	let (mut doc, mut grid) = grid_viewport(340.0, 1.0);
+	let m = Metrics { font: 13, w: 8.0, h: 17.0, advance: 8.0 };
+	let screen = stencil_term::Screen::new(130, 51);
+	let mut term = Terminal::remote(screen, Silent, &stencil_term::Inbox::new());
+	term.screen_mut().feed(b"$ ");
+	for smooth_scroll in [true, false] {
+		grid.set_options(&mut doc, Options {
+			padding: Vec2::ZERO,
+			smooth_scroll,
+			..Options::default()
+		});
+		grid.lay_out(&mut doc, &mut term, m);
+		assert_eq!(grid.view.scroll, 0.0);
+		assert_eq!(grid.view.layout.end, 1);
+	}
+}
+
+#[test]
+fn fractional_scale_fitted_grid_shows_every_row() {
+	let padding = Vec2::new(8.0, 8.0);
+	let visible = [(1.5, 26.0, 328.0), (1.25, 22.0, 280.0)].map(|(scale, pixels, h)| {
+		let (mut doc, mut grid) = grid_viewport(h, scale);
+		grid.set_options(&mut doc, Options { padding, ..Options::default() });
+		let m = Metrics { font: 13, w: 8.0, h: pixels / scale, advance: 8.0 };
+		let (cols, rows) = grid_size(800.0, h, m, padding).unwrap();
+		let mut screen = stencil_term::Screen::new(cols, rows);
+		screen.feed(b"\x1b[?1049h\x1b[999;1H");
+		let mut term = Terminal::remote(screen, Silent, &stencil_term::Inbox::new());
+		grid.lay_out(&mut doc, &mut term, m);
+		(rows, grid.view.view_h / f64::from(m.h), grid.view.scroll)
+	});
+	assert_eq!(visible, [(18, 18.0, 0.0), (15, 15.0, 0.0)]);
+}
+
 /// A passive alternate-screen mirror taller than its viewport scrolls its
 /// bottom rows into view through `view.scroll`; pointer hit-testing must
 /// resolve those displayed rows rather than ignoring the scroll offset.
@@ -2321,14 +2370,17 @@ fn scrolled_alt_screen_pointer_hits_displayed_rows() {
 	handle.with(&mut doc, |grid, doc, term| {
 		let term = term.expect("a terminal");
 		let origin = doc.rect_now(grid.drawn.rows_el).raw();
-		let ((top_row, _), _) = grid
-			.cell_at(doc, term, origin.x + 4.0, origin.y + 8.0)
-			.expect("top visual row");
-		let ((bottom_row, _), _) = grid
-			.cell_at(doc, term, origin.x + 4.0, origin.y + 45.0 * 17.0 + 8.0)
-			.expect("bottom visual row");
-		assert_eq!(top_row, 5, "rows 0..5 scrolled above the 46-row viewport");
-		assert_eq!(bottom_row, 50, "bottom visual row shows row 50, not 45");
+		for (cursor, first) in [("\x1b[51H", 5), ("\x1b[1H", 0), ("\x1b[3H", 2)] {
+			term.screen_mut().feed(cursor.as_bytes());
+			grid.draw(doc, term);
+			let hit = |y| {
+				let ((row, _), _) = grid
+					.cell_at(doc, term, origin.x + 4.0, origin.y + y)
+					.expect("displayed row");
+				row
+			};
+			assert_eq!((hit(8.0), hit(45.0 * 17.0 + 8.0)), (first, first + 45));
+		}
 	});
 }
 

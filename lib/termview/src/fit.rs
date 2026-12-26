@@ -281,13 +281,18 @@ pub fn grid_size(w: f32, h: f32, m: Metrics, pad: Vec2) -> Option<(u16, u16)> {
 	if w <= 0.0 || h <= 0.0 {
 		return None;
 	}
-	#[expect(
-		clippy::cast_possible_truncation,
-		clippy::cast_sign_loss,
-		reason = "clamped to 2..=u16::MAX before the cast"
-	)]
-	let fit = |space: f32, cell: f32, min: f32| {
-		(space / cell).floor().clamp(min, f32::from(u16::MAX)) as u16
-	};
-	Some((fit(w - 2.0 * pad.x, m.w, 2.0), fit(h - 2.0 * pad.y, m.h, 1.0)))
+	Some((whole_cells(w - 2.0 * pad.x, m.w, 2.0), visible_rows(h, m, pad)))
+}
+
+pub(super) fn visible_rows(h: f32, m: Metrics, pad: Vec2) -> u16 {
+	whole_cells(h - 2.0 * pad.y, m.h, 1.0)
+}
+
+#[expect(
+	clippy::cast_possible_truncation,
+	clippy::cast_sign_loss,
+	reason = "clamped to the grid limits before the cast"
+)]
+fn whole_cells(space: f32, cell: f32, min: f32) -> u16 {
+	(space / cell).floor().clamp(min, f32::from(u16::MAX)) as u16
 }

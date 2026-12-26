@@ -1946,12 +1946,10 @@ impl Client {
 		}
 	}
 
-	/// Records the grid size this passive viewer's layout box wants for `pane`
-	/// without resizing its mirror screen. When another viewer holds sizing,
-	/// forwards the change to the daemon so `client.view` keeps this window's
-	/// latest desired size for future handoff or focus reclaim.
+	/// Reports this viewer's box without resizing its mirror locally. The
+	/// daemon applies it for the holder (even when unfocused) and remembers
+	/// it for other viewers. Don't claim a vacant pane with a passive fit.
 	pub fn report_size(&self, pane: u64, cols: u16, rows: u16, width: u16, height: u16) {
-		let conn = self.conn_id();
 		let size = (cols, rows, width, height);
 		let forward = {
 			let mut panes = self.shared.panes.lock();
@@ -1959,10 +1957,7 @@ impl Client {
 			if state.size.replace(size) != Some(size) {
 				state.unsent = true;
 			}
-			let forward = state.unsent
-				&& state
-					.holder
-					.is_some_and(|holder| holder != 0 && holder != conn);
+			let forward = state.unsent && state.holder.is_some_and(|holder| holder != 0);
 			if forward {
 				state.unsent = false;
 			}
