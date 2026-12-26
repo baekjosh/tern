@@ -2,7 +2,7 @@
    shared frame in widget-cards.css. Classes: `.wgc-usage-*`.
 
    .wgc-name .wgc-sub              the head's sub: one line, cut at its end
-   .wgc-usage-when                 how old the report is
+   .wgc-usage-when(data-tone=warn) how old the report is, warn when held
    .wgc-usage-refresh(.busy)       refresh, spinning while omp answers
    .wgc-usage-pool > .wgc-usage-win  a pooled window: name · reset · share,
      .wgc-usage-track > .wgc-usage-fill + .wgc-usage-tick (pooled: the share of the account
@@ -52,6 +52,9 @@
 		font: 11.5px var(--sans);
 		font-variant-numeric: tabular-nums;
 		white-space: nowrap;
+		&[data-tone='warn'] {
+			color: var(--warn-ink);
+		}
 	}
 	.wgc-usage-refresh.busy svg {
 		animation: wgcUsageSpin 0.9s linear infinite;

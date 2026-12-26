@@ -434,4 +434,68 @@ mod tests {
 		feeds.ask_hosts(&[], false, late);
 		assert!(feeds.hosts.is_empty());
 	}
+
+	#[test]
+	fn held_readings_with_equal_fetch_times_keep_this_machine_over_an_unfocused_host() {
+		let fetched_ms = 10_000;
+		let live = |generated_ms: i64, used: f64| {
+			json!({
+				"generatedAt": generated_ms,
+				"reports": [{
+					"provider": "anthropic",
+					"fetchedAt": fetched_ms,
+					"metadata": {"email": "ada@example.com"},
+					"limits": [{
+						"id": "anthropic:7d",
+						"scope": {"provider": "anthropic", "windowId": "7d"},
+						"window": {"id": "7d", "label": "7 Day", "durationMs": 604_800_000},
+						"amount": {"usedFraction": used, "unit": "percent"},
+					}],
+				}],
+			})
+		};
+		let silent = |generated_ms: i64| {
+			json!({
+				"generatedAt": generated_ms,
+				"reports": [],
+				"accountsWithoutUsage": [{"provider": "anthropic", "type": "oauth", "email": "grace@example.com"}],
+				"disabledCredentials": [{"provider": "anthropic", "type": "oauth", "email": "ada@example.com", "cause": "Refresh token expired"}],
+				"capacity": {},
+			})
+		};
+		let (client, sent) = recording(OMP_USAGE_LEVEL, None);
+		let hosts = [(1, Some(&client))];
+		let mut feeds = Feeds::default();
+		let here_live = crate::usage::read(&live(20_000, 0.75)).unwrap();
+		feeds.usage = Some(here_live);
+
+		// Remote host polls 47s later against the same broker-cached `fetchedAt`.
+		let poll_remote = NOW + jiff::SignedDuration::from_secs(67);
+		feeds.ask_hosts(&hosts, false, poll_remote);
+		let &(id, ticket, _) = asked(&sent).last().unwrap();
+		answer(&client, id, ticket, Ok(live(67_000, 0.25)));
+		take_at(&mut feeds, poll_remote);
+
+		// Both hosts go silent and hold their previous reading.
+		let later = NOW + jiff::SignedDuration::from_mins(10);
+		let mut here_silent = crate::usage::read(&silent(600_000)).unwrap();
+		here_silent.hold(feeds.usage.as_ref().unwrap(), later);
+		feeds.usage = Some(here_silent);
+
+		feeds.ask_hosts(&hosts, true, later);
+		let &(id, ticket, _) = asked(&sent).last().unwrap();
+		answer(&client, id, ticket, Ok(silent(600_000)));
+		take_at(&mut feeds, later);
+
+		// Local focus: this machine beats the unfocused remote host on the tie.
+		let (p, source) = feeds.provider("anthropic").unwrap();
+		assert!(matches!(source, Source::Here), "expected local source, got {}", p.name);
+		assert_eq!(p.peak(), 0.75);
+
+		// Focusing the remote host picks that host's held reading instead.
+		feeds.host = 1;
+		let (p, source) = feeds.provider("anthropic").unwrap();
+		assert!(matches!(source, Source::Host(_)));
+		assert_eq!(p.peak(), 0.25);
+	}
 }

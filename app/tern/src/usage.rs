@@ -29,8 +29,20 @@ pub struct Report {
 	/// When omp made it (`generatedAt`).
 	pub generated: Option<Timestamp>,
 	/// The providers omp knows accounts of without a window to tell
-	/// (`accountsWithoutUsage`): [`Self::hold`] keeps their last reading.
-	pub silent:    Vec<String>,
+	/// (`accountsWithoutUsage`, `disabledCredentials`,
+	/// `orgPolicyRejectedAccounts`): [`Self::hold`] keeps their last reading
+	/// and brings their quiet-account diagnostics onto it.
+	pub silent:    Vec<Silent>,
+}
+
+/// A provider omp knows accounts of without a window to tell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Silent {
+	/// omp's id for it (`anthropic`).
+	pub id:    String,
+	/// Its accounts without usage, including disabled and org-policy-rejected
+	/// ones.
+	pub quiet: Vec<Quiet>,
 }
 
 /// How long a reading holds over reports that tell none for its provider.
@@ -46,18 +58,40 @@ impl Report {
 		self.providers.iter().find(|p| p.id == id)
 	}
 
+	/// Whether omp knew accounts of provider `id` without usage to tell.
+	pub fn is_silent(&self, id: &str) -> bool {
+		self.silent.iter().any(|s| s.id == id)
+	}
+
 	/// Keeps `last`'s reading of each provider omp went silent on (its
-	/// broker out of reach, its cache just cleared) while the reading is
-	/// within [`HOLD`] of `now`, marked [`Provider::held`]. A provider whose
-	/// accounts are gone is not silent and leaves with them.
+	/// broker out of reach, its cache just cleared, its credentials disabled
+	/// or rejected by org policy) while the reading is within [`HOLD`] of
+	/// `now`, marked [`Provider::held`], and refreshes its [`Provider::quiet`]
+	/// accounts from this report. A provider whose accounts are gone is not
+	/// silent and leaves with them.
 	pub fn hold(&mut self, last: &Self, now: Timestamp) {
 		let held: Vec<Provider> = self
 			.silent
 			.iter()
-			.filter_map(|id| {
-				let old = last.provider(id)?;
-				let read = old.held.or(last.generated)?;
-				(now.duration_since(read) <= HOLD).then(|| Provider { held: Some(read), ..old.clone() })
+			.filter_map(|silent| {
+				let old = last.provider(&silent.id)?;
+				let read = old.held.or_else(|| old.read_at(last.generated))?;
+				let quiet = silent
+					.quiet
+					.iter()
+					.filter(|q| {
+						q.disabled.is_some()
+							|| q.rejected.is_some()
+							|| q.who.is_none()
+							|| !old.accounts.iter().any(|a| a.who == q.who)
+					})
+					.cloned()
+					.collect();
+				(now.duration_since(read) <= HOLD).then(|| Provider {
+					held: Some(read),
+					quiet,
+					..old.clone()
+				})
 			})
 			.collect();
 		if held.is_empty() {
@@ -72,9 +106,13 @@ impl Report {
 	/// Ages the report while no newer one comes: once it is `after` old its
 	/// providers are held ([`Provider::held`]), and past [`HOLD`] they leave.
 	pub fn lapse(&mut self, now: Timestamp, after: jiff::SignedDuration) {
-		let read = self.generated.filter(|at| now.duration_since(*at) >= after);
-		for provider in &mut self.providers {
-			provider.held = provider.held.or(read);
+		if self
+			.generated
+			.is_some_and(|at| now.duration_since(at) >= after)
+		{
+			for provider in &mut self.providers {
+				provider.held = provider.held.or_else(|| provider.read_at(self.generated));
+			}
 		}
 		self
 			.providers
@@ -105,6 +143,17 @@ impl Provider {
 	pub fn at_host(&mut self, host: &str) {
 		self.name.push_str(" · ");
 		self.name.push_str(host);
+	}
+
+	/// When its accounts were last fetched upstream when every reporting
+	/// account carries [`Account::fetched`], clamped to `fallback` so host
+	/// clock skew cannot advance a held reading; else `fallback`.
+	pub fn read_at(&self, fallback: Option<Timestamp>) -> Option<Timestamp> {
+		if !self.accounts.is_empty() && self.accounts.iter().all(|a| a.fetched.is_some()) {
+			let latest = self.accounts.iter().filter_map(|a| a.fetched).max()?;
+			return Some(fallback.map_or(latest, |cap| latest.min(cap)));
+		}
+		fallback
 	}
 
 	/// The windows a compact widget shows, as indices into `windows`: the
@@ -347,6 +396,8 @@ pub struct Quiet {
 	/// Why omp stopped using its credentials, when it did: it is signed
 	/// out until it logs in again.
 	pub disabled: Option<String>,
+	/// Why omp excluded it under an org policy, when it did.
+	pub rejected: Option<String>,
 }
 
 /// Why `omp usage --json`'s output does not read as a [`Report`].
@@ -435,17 +486,23 @@ pub fn read(doc: &Value) -> Result<Report, UsageError> {
 		})
 		.collect();
 	providers.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-	let mut silent: Vec<String> = doc
-		.get("accountsWithoutUsage")
-		.and_then(Value::as_array)
-		.map_or(&[][..], Vec::as_slice)
-		.iter()
-		.filter_map(|e| e.get("provider").and_then(Value::as_str))
-		.filter(|id| !providers.iter().any(|p| p.id == *id))
-		.map(str::to_owned)
+	let mut silent_ids: Vec<&str> =
+		["accountsWithoutUsage", "disabledCredentials", "orgPolicyRejectedAccounts"]
+			.into_iter()
+			.flat_map(|key| {
+				doc.get(key)
+					.and_then(Value::as_array)
+					.map_or(&[][..], Vec::as_slice)
+			})
+			.filter_map(|e| e.get("provider").and_then(Value::as_str))
+			.filter(|id| !id.is_empty() && !providers.iter().any(|p| p.id == *id))
+			.collect();
+	silent_ids.sort_unstable();
+	silent_ids.dedup();
+	let silent = silent_ids
+		.into_iter()
+		.map(|id| Silent { id: id.to_owned(), quiet: quiet(doc, id, &[]) })
 		.collect();
-	silent.sort_unstable();
-	silent.dedup();
 	Ok(Report { providers, generated: now, silent })
 }
 
@@ -695,8 +752,8 @@ fn account(report: Option<&Map<String, Value>>, cells: Vec<Option<Cell>>) -> Acc
 }
 
 /// Provider `id`'s accounts omp knows without usage: `accountsWithoutUsage`,
-/// then `disabledCredentials` (one entry per email), leaving out those
-/// that report usage among `accounts` all the same.
+/// `disabledCredentials`, and `orgPolicyRejectedAccounts` (one entry per
+/// email), leaving out those that report usage among `accounts` all the same.
 fn quiet(doc: &Map<String, Value>, id: &str, accounts: &[Account]) -> Vec<Quiet> {
 	let entries = |key: &str| {
 		doc.get(key)
@@ -718,7 +775,7 @@ fn quiet(doc: &Map<String, Value>, id: &str, accounts: &[Account]) -> Vec<Quiet>
 	for e in entries("accountsWithoutUsage") {
 		let who = text(e, "email");
 		let key = text(e, "type").as_deref() == Some("api_key");
-		out.push(Quiet { who, key, disabled: None });
+		out.push(Quiet { who, key, disabled: None, rejected: None });
 	}
 	for e in entries("disabledCredentials") {
 		let who = text(e, "email");
@@ -729,7 +786,18 @@ fn quiet(doc: &Map<String, Value>, id: &str, accounts: &[Account]) -> Vec<Quiet>
 			known.disabled = Some(why);
 		} else {
 			let key = text(e, "type").as_deref() == Some("api_key");
-			out.push(Quiet { who, key, disabled: Some(why) });
+			out.push(Quiet { who, key, disabled: Some(why), rejected: None });
+		}
+	}
+	for e in entries("orgPolicyRejectedAccounts") {
+		let who = text(e, "email");
+		let why = text(e, "status")
+			.unwrap_or_else(|| stencil_i18n::tr!("cli.usage.omp_rejected_by_org_policy").into_owned());
+		if let Some(known) = out.iter_mut().find(|q| q.who.is_some() && q.who == who) {
+			known.rejected = Some(why);
+		} else {
+			let key = text(e, "type").as_deref() == Some("api_key");
+			out.push(Quiet { who, key, disabled: None, rejected: Some(why) });
 		}
 	}
 	out.retain(|q| q.who.is_none() || !accounts.iter().any(|a| a.who == q.who));
@@ -1411,6 +1479,51 @@ mod tests {
 	}
 
 	#[test]
+	fn a_silent_disabled_provider_holds_by_fetched_time_and_surfaces_signed_out_account() {
+		let live = json!({
+			"generatedAt": NOW,
+			"reports": [{
+				"provider": "anthropic",
+				"fetchedAt": NOW - 180_000,
+				"metadata": {"email": "ada@example.com"},
+				"limits": [{
+					"id": "anthropic:7d",
+					"scope": {"provider": "anthropic", "windowId": "7d"},
+					"window": {"id": "7d", "label": "7 Day", "durationMs": 7 * 24 * HOUR, "resetsAt": NOW + HOUR},
+					"amount": {"usedFraction": 0.99},
+				}],
+			}],
+		});
+		let last = parse(live.to_string().as_bytes()).expect("live reads");
+		let after_disable = json!({
+			"generatedAt": NOW + HOUR,
+			"reports": [],
+			"accountsWithoutUsage": [],
+			"disabledCredentials": [{
+				"provider": "anthropic",
+				"type": "oauth",
+				"email": "ada@example.com",
+				"cause": "Refresh token expired",
+			}],
+			"capacity": {},
+		});
+		let mut next = parse(after_disable.to_string().as_bytes()).expect("silent reads");
+		next.hold(&last, at(1).expect("a time"));
+		let claude = next
+			.provider("anthropic")
+			.expect("disabled provider stays held");
+		assert_eq!(claude.held, Timestamp::from_millisecond(NOW - 180_000).ok());
+		assert!(
+			claude.quiet.iter().any(|q| {
+				q.who.as_deref() == Some("ada@example.com")
+					&& q.disabled.as_deref() == Some("Refresh token expired")
+			}),
+			"quiet accounts should surface the newly disabled account: {:?}",
+			claude.quiet
+		);
+	}
+
+	#[test]
 	fn a_provider_that_reports_again_drops_the_held_reading() {
 		let mut held = silent_report(1);
 		held.hold(&report(), at(1).expect("a time"));
@@ -1557,16 +1670,23 @@ mod tests {
 				who:      Some(String::from("ken@example.com")),
 				key:      false,
 				disabled: Some(String::from("token expired")),
+				rejected: None,
 			},
 			Quiet {
 				who:      Some(String::from("joan@example.org")),
 				key:      false,
 				disabled: Some(String::from("omp disabled its credentials")),
+				rejected: None,
 			},
 		]);
 		// ada reports usage, signed out or not.
 		let claude = report.provider("anthropic").expect("claude");
-		assert_eq!(claude.quiet, [Quiet { who: None, key: true, disabled: None }]);
+		assert_eq!(claude.quiet, [Quiet {
+			who:      None,
+			key:      true,
+			disabled: None,
+			rejected: None,
+		}]);
 	}
 
 	#[test]

@@ -266,10 +266,11 @@ impl Card for UsageCard {
 			},
 			|p| std::borrow::Cow::Borrowed(p.name.as_str()),
 		);
+		let held = self.provider.as_ref().is_some_and(|p| p.held.is_some());
 		let when = if self.busy {
 			tr!("widgets.cards_usage.updating").into_owned()
 		} else {
-			self.generated.map_or_default(|at| ago(at, now))
+			self.generated.map_or_default(|at| ago(at, now, held))
 		};
 		let (content, sub) = match (self.report, self.provider.as_ref()) {
 			(false, _) => match self.failed.as_deref() {
@@ -310,7 +311,7 @@ impl Card for UsageCard {
 						<span class="wgc-title">{title}</span>
 						<span class="wgc-sub" class:none={sub.is_empty()}>{sub}</span>
 					</div>
-					<span class="wgc-meta wgc-usage-when">{when}</span>
+					<span class="wgc-meta wgc-usage-when" data-tone={(!self.busy && held).then_some("warn")}>{when}</span>
 					<div class="wgc-tools" hidden={self.chat}>
 						<button class="wgc-act wgc-usage-refresh" class:busy={self.busy}
 							aria-label={tr!("widgets.cards_usage.refresh_usage")} title={tr!("widgets.cards_usage.ask_omp_for_usage_again")}
@@ -578,8 +579,8 @@ fn quiet(q: &Quiet) -> Other {
 		None => (tr!("widgets.cards_usage.an_account").into_owned(), String::new()),
 	};
 	let name = q.who.clone().unwrap_or_else(|| local.clone());
-	match &q.disabled {
-		Some(why) => Other {
+	if let Some(why) = &q.disabled {
+		Other {
 			local,
 			domain,
 			note: tr!("widgets.cards_usage.signed_out").into_owned(),
@@ -589,8 +590,21 @@ fn quiet(q: &Quiet) -> Other {
 				name = stencil_i18n::Arg::display(&name),
 				why = stencil_i18n::Arg::display(&why),
 			),
-		},
-		None => Other {
+		}
+	} else if let Some(why) = &q.rejected {
+		Other {
+			local,
+			domain,
+			note: tr!("widgets.cards_usage.org_policy").into_owned(),
+			tone: Some("warn"),
+			title: tr!(
+				"widgets.cards_usage.omp_rejected_by_org_policy",
+				name = stencil_i18n::Arg::display(&name),
+				why = stencil_i18n::Arg::display(&why),
+			),
+		}
+	} else {
+		Other {
 			local,
 			domain,
 			note: tr!("widgets.cards_usage.no_usage").into_owned(),
@@ -599,7 +613,7 @@ fn quiet(q: &Quiet) -> Other {
 				"widgets.cards_usage.omp_has_no_usage_to_show_for_it",
 				name = stencil_i18n::Arg::display(&name),
 			),
-		},
+		}
 	}
 }
 
@@ -691,22 +705,33 @@ fn grouped(n: f64) -> String {
 	out
 }
 
-/// How long ago `at` was from `now`: `Updated just now`, `Updated 2m ago`.
-fn ago(at: Timestamp, now: Timestamp) -> String {
+/// How long ago `at` was from `now`: `Updated just now` / `Updated 2m ago`,
+/// or `Last read …` when the provider's reading is held.
+fn ago(at: Timestamp, now: Timestamp, held: bool) -> String {
 	let secs = now.duration_since(at).as_secs().max(0);
-	match secs {
-		0..60 => tr!("widgets.cards_usage.updated_just_now").into_owned(),
-		60..3_600 => {
+	match (held, secs) {
+		(false, 0..60) => tr!("widgets.cards_usage.updated_just_now").into_owned(),
+		(false, 60..3_600) => {
 			tr!("widgets.cards_usage.updated_m_ago", value = stencil_i18n::Arg::display(&(secs / 60)),)
 		},
-		3_600..86_400 => tr!(
+		(false, 3_600..86_400) => tr!(
 			"widgets.cards_usage.updated_h_ago",
 			value = stencil_i18n::Arg::display(&(secs / 3_600)),
 		),
-		_ => tr!(
+		(false, _) => tr!(
 			"widgets.cards_usage.updated_d_ago",
 			value = stencil_i18n::Arg::display(&(secs / 86_400)),
 		),
+		(true, 0..60) => tr!("widgets.cards_usage.held_just_now").into_owned(),
+		(true, 60..3_600) => {
+			tr!("widgets.cards_usage.held_m_ago", value = stencil_i18n::Arg::display(&(secs / 60)),)
+		},
+		(true, 3_600..86_400) => {
+			tr!("widgets.cards_usage.held_h_ago", value = stencil_i18n::Arg::display(&(secs / 3_600)),)
+		},
+		(true, _) => {
+			tr!("widgets.cards_usage.held_d_ago", value = stencil_i18n::Arg::display(&(secs / 86_400)),)
+		},
 	}
 }
 
@@ -934,5 +959,71 @@ mod tests {
 		let (row, flames) = cells(61);
 		assert_eq!((&row[0], &row[1]), (&warned("4h59m"), &quiet_pace("4h59m")));
 		assert_eq!((&row[5], flames), (&warned("2h59m"), 1));
+	}
+
+	#[test]
+	fn a_held_card_marks_its_age_and_shows_signed_out_and_org_policy_accounts() {
+		const HOUR: i64 = 3_600_000;
+		const NOW: i64 = 1_800_000_000_000;
+		let live = serde_json::json!({
+			"generatedAt": NOW,
+			"reports": [{
+				"provider": "anthropic",
+				"fetchedAt": NOW,
+				"metadata": {"email": "ada@example.com"},
+				"limits": [{
+					"id": "anthropic:7d",
+					"scope": {"provider": "anthropic", "windowId": "7d"},
+					"window": {"id": "7d", "label": "7 Day", "durationMs": 7 * 24 * HOUR, "resetsAt": NOW + HOUR},
+					"amount": {"usedFraction": 0.99},
+				}],
+			}],
+		});
+		let silent = serde_json::json!({
+			"generatedAt": NOW + 6 * HOUR,
+			"reports": [],
+			"accountsWithoutUsage": [
+				{"provider": "anthropic", "type": "oauth", "email": "grace@example.com"},
+			],
+			"disabledCredentials": [
+				{"provider": "anthropic", "type": "oauth", "email": "ada@example.com", "cause": "Refresh token expired"},
+			],
+			"orgPolicyRejectedAccounts": [
+				{"provider": "anthropic", "type": "oauth", "email": "grace@example.com", "status": "rejected by org policy", "eligible": false},
+			],
+			"capacity": {},
+		});
+		let last = crate::usage::parse(live.to_string().as_bytes()).expect("live reads");
+		let mut report = crate::usage::parse(silent.to_string().as_bytes()).expect("silent reads");
+		let now = Timestamp::from_millisecond(NOW + 6 * HOUR).expect("a time");
+		report.hold(&last, now);
+		let live_provider = last.provider("anthropic").expect("live provider");
+		let mut live_card = UsageCard {
+			id: String::from("anthropic"),
+			provider: Some(live_provider.clone()),
+			report: true,
+			generated: last.generated,
+			now: Some(now),
+			..UsageCard::default()
+		};
+		let mut doc = Document::new();
+		let body = doc.body();
+		live_card.paint(&mut doc, body);
+		assert_eq!(toned(&doc, ".wgc-usage-when"), [quiet_pace("Updated 6h ago")]);
+
+		let provider = report.provider("anthropic").expect("held provider");
+		let mut card = UsageCard {
+			id: String::from("anthropic"),
+			provider: Some(provider.clone()),
+			report: true,
+			generated: provider.held,
+			now: Some(now),
+			..UsageCard::default()
+		};
+		let mut doc = Document::new();
+		let body = doc.body();
+		card.paint(&mut doc, body);
+		assert_eq!(toned(&doc, ".wgc-usage-when"), [warned("Last read 6h ago")]);
+		assert_eq!(toned(&doc, ".wgc-usage-note"), [warned("Org policy"), warned("Signed out")]);
 	}
 }
